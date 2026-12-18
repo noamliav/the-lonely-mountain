@@ -1,0 +1,15 @@
+name: lonely-mountain
+version: "1.0.0"
+description: "An animated mountain-at-dusk theme for Hermes Desktop, plus a matching animated pet. Behind your window sits a full-bleed painting of a snow-capped peak over a lake at twilight — no network requests — brought to life with slow parallax drift, a breathing sunset glow and alpenglow on the peak, twinkling stars, drifting valley mist, flickering lights in a lakeside town, fireflies and embers that part around the cursor, flocks of ravens, and a great dragon that wakes on demand, crosses the sky and breathes fire. Typing releases rising embers from the composer; Enter bursts them. Ships Dusk over the Mountain (dark) and Old Map (light). The same package installs the Mountain Whelp pet (a bearded mountain warden riding his battle boar) into this agent's pets directory on request, and can make it the active pet."
+author: Noam Liav
+manifest_version: 1
+kind: standalone
+license: MIT
+homepage: https://github.com/noamliav/the-lonely-mountain
+requires_hermes: ">=1.0.0"
+tags: [desktop, theme, theme-pack, pet, animation]
+provides_tools:
+  - lonely_mountain_pet
+provides_hooks: []
+provides_middleware: []
+requires_env: []
