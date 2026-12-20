@@ -17,7 +17,8 @@
  *                  dragon with its fire, and the embers that rise from the top edge of the composer
  *                  while you type (a burst when a message goes out). The layer tells the plugin
  *                  where the composer is and whether the chat is on its landing screen, so nothing
- *                  has to look for them in the page.
+ *                  has to look for them in the page. Inside a chat the theme CSS lowers the layer
+ *                  (by the plugin's own marker) so all of it passes behind the transcript text.
  *   - PALETTE_AREA five command-palette entries.
  *
  * Dark mode = "Dusk over the Mountain". Light mode = "Old Map" (parchment wash over the painting).
@@ -69,10 +70,7 @@ const MTN = {
   dragonEvery: [55, 110], // seconds between spontaneous dragon fly-bys
   dragonFirst: 5, // seconds after load before the dragon's first dramatic entrance
   dimLevels: [0.42, 0.58, 0.72], // photo darkening while chatting (landing screen is always bright)
-  landingDim: 0.14,
-  // The overlay sits above the transcript, so inside a chat the moving things are drawn lighter
-  // than they were behind the text. On the landing screen nothing is lowered.
-  chatAlpha: { motes: 0.45, ravens: 0.6, dragon: 0.34, dragonCalled: 0.6 }
+  landingDim: 0.14
 }
 
 // Anchors in the source painting, normalised 0..1 (so overlays follow the painting).
@@ -481,6 +479,14 @@ ${T}:not(.dark) body::after {
   ${layers} {
     animation: none !important;
   }
+}
+
+/* The overlay layer that holds the creatures sits above the transcript by default. Inside a chat it is
+   lowered (the selector names only the plugin's own marker) so the ravens, the dragon and the embers
+   pass behind the text, as the painting always did. On the landing screen it stays on top, because
+   the painted peak is a button there. */
+${T} :has(> [data-mtn-layer='chat']) {
+  z-index: -1 !important;
 }
 
 /* Shell: the app's own opaque painters are cleared so the backdrop shows (the same rules the app's
@@ -913,7 +919,7 @@ function createWorld(canvas, api) {
     }
   }
 
-  const wakeDragon = (fromPeak = false, called = false) => {
+  const wakeDragon = (fromPeak = false) => {
     if (dragon) {
       return
     }
@@ -937,7 +943,6 @@ function createWorld(canvas, api) {
       sc1: fromPeak ? 1.05 : 0.96,
       x: 0,
       y: 0,
-      called: called || fromPeak,
       mouth: null
     }
 
@@ -961,7 +966,7 @@ function createWorld(canvas, api) {
     for (let i = 0; i < n && sparks.length < 160; i++) {
       sparks.push({
         x: rand(c.left + c.width * 0.06, c.left + c.width * 0.94),
-        y: c.top + 2,
+        y: c.top - 2,
         vx: rand(burst ? -46 : -14, burst ? 46 : 14),
         vy: -rand(burst ? 50 : 28, burst ? 130 : 78),
         life: 0,
@@ -1057,8 +1062,7 @@ function createWorld(canvas, api) {
             life: 0,
             max: rand(0.5, 1.3),
             r: rand(1.1, 2.7) * sc,
-            spark: true,
-            called: dragon.called
+            spark: true
           })
         }
       }
@@ -1105,7 +1109,6 @@ function createWorld(canvas, api) {
   const draw = () => {
     const st = api.state()
     const dark = st.dark
-    const landing = st.landing
 
     if (!st.animate || motion.matches) {
       g.setTransform(1, 0, 0, 1, 0, 0)
@@ -1117,19 +1120,13 @@ function createWorld(canvas, api) {
     g.setTransform(dpr, 0, 0, dpr, 0, 0)
     g.clearRect(0, 0, W, H)
 
-    const kMotes = landing ? 1 : MTN.chatAlpha.motes
-    const kRavens = landing ? 1 : MTN.chatAlpha.ravens
-
     g.globalCompositeOperation = 'source-over'
-    g.globalAlpha = kRavens
     const ravenColor = dark ? 'rgba(12,8,20,0.9)' : 'rgba(42,26,38,0.82)'
 
     for (const b of birds) {
       const flap = Math.sin(clock * b.fs + b.ph) * (0.62 + 0.38 * Math.sin(clock * 0.42 + b.ph))
       drawRaven(g, b.x, b.y, b.size, flap, b.dir, ravenColor)
     }
-
-    g.globalAlpha = 1
 
     for (const r of ripples) {
       const u = r.life / 1.6
@@ -1143,8 +1140,7 @@ function createWorld(canvas, api) {
     if (dragon) {
       const S = Math.min(W, H) * 0.165 * (dragon.sc ?? 1)
       const edge = clamp(Math.min(dragon.t, dragon.life - dragon.t) / 1.2, 0, 1)
-      const kDragon = landing ? 1 : dragon.called ? MTN.chatAlpha.dragonCalled : MTN.chatAlpha.dragon
-      dragon.fade = edge * kDragon
+      dragon.fade = edge
       dragon.mouth = drawDragon(g, dragon, S, clock, dark, assets.dragon, assets.fire)
       g.globalAlpha = 1
     }
@@ -1154,8 +1150,7 @@ function createWorld(canvas, api) {
 
       for (const f of fire) {
         const u = f.life / f.max
-        const k = landing ? 1 : f.called ? MTN.chatAlpha.dragonCalled : MTN.chatAlpha.dragon
-        const a = (1 - u) * (dark ? 0.92 : 0.65) * k
+        const a = (1 - u) * (dark ? 0.92 : 0.65)
         const rgb = u < 0.4 ? '255,222,126' : '255,112,38'
         glow(g, f.x, f.y, f.r * 3.4, rgb, a * 0.45)
         g.fillStyle = `rgba(${rgb},${a})`
@@ -1170,10 +1165,10 @@ function createWorld(canvas, api) {
     g.globalCompositeOperation = dark ? 'lighter' : 'source-over'
 
     for (const mo of motes) {
-      const a = (0.22 + 0.65 * (0.5 + 0.5 * Math.sin(clock * mo.sp + mo.ph))) * (dark ? 1 : 0.6) * kMotes
+      const a = (0.22 + 0.65 * (0.5 + 0.5 * Math.sin(clock * mo.sp + mo.ph))) * (dark ? 1 : 0.6)
       const rgb = mo.ember ? '255,140,60' : dark ? '230,255,150' : '190,120,30'
       glow(g, mo.x, mo.y, mo.sz * 5, rgb, a * 0.55)
-      g.fillStyle = `rgba(${rgb},${Math.min(1, a + 0.15 * kMotes)})`
+      g.fillStyle = `rgba(${rgb},${Math.min(1, a + 0.15)})`
       g.beginPath()
       g.arc(mo.x, mo.y, mo.sz * 0.7, 0, 6.2832)
       g.fill()
@@ -1540,7 +1535,7 @@ function MountainOverlay() {
         type: 'button',
         'aria-label': 'Wake the dragon',
         title: 'Wake the dragon',
-        onClick: () => worldRef.current?.wakeDragon(true, true),
+        onClick: () => worldRef.current?.wakeDragon(true),
         style: {
           position: 'absolute',
           left: px - r,
@@ -1558,7 +1553,12 @@ function MountainOverlay() {
     )
   }
 
-  return jsxs('div', { style: { position: 'absolute', inset: 0, pointerEvents: 'none' }, children: kids })
+  // The marker lets the theme CSS lower this layer behind the transcript while a chat is open.
+  return jsxs('div', {
+    'data-mtn-layer': chat.landing ? 'landing' : 'chat',
+    style: { position: 'absolute', inset: 0, pointerEvents: 'none' },
+    children: kids
+  })
 }
 
 /* ── Plugin export ───────────────────────────────────────────────────────── */
@@ -1664,7 +1664,7 @@ export default {
         id: `${NAME}.dragon`,
         label: 'Lonely Mountain: Wake the dragon',
         keywords: ['lonely', 'mountain', 'dragon', 'fire', 'wake'],
-        run: () => withWorld(w => w.wakeDragon(true, true))
+        run: () => withWorld(w => w.wakeDragon(true))
       }
     })
 

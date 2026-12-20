@@ -16,7 +16,7 @@ One animated theme pack for Hermes Desktop with **Dusk over the Mountain** (dark
 
 - **A full-bleed painted backdrop** embedded in the plugin as a WebP data URI — the theme makes **zero network requests**, so it works offline and behind any firewall. It is painted by the theme's own CSS, behind the app.
 - **Living atmosphere:** slow drift of the painting, a breathing sunset glow on the horizon and alpenglow on the peak, twinkling stars, drifting valley mist and the lights of the lakeside town (all theme CSS), and fireflies and embers in the foreground that part around your cursor (drawn in the chat overlay).
-- **Ravens** that cross the sky every so often, and a **dragon** that wakes on its own every minute or two — or on demand — flies across the open sky and breathes fire. Click the peak on the landing screen to wake it; inside a chat use the command palette. Inside a chat the creatures are drawn lighter so the transcript stays readable.
+- **Ravens** that cross the sky every so often, and a **dragon** that wakes on its own every minute or two — or on demand — flies across the open sky and breathes fire. Click the peak on the landing screen to wake it; inside a chat use the command palette. Inside a chat they pass behind the transcript text, as the painting does.
 - **Composer life:** typing releases rising embers from the top edge of the message box; sending a message bursts them.
 - **Two palettes:** *Dusk over the Mountain* (indigo sky, amber horizon, snow-white peak) in dark mode and *Old Map* (warm parchment, ink, forge copper) in light mode. Both are accent-retint-safe, so `/skin lonely-mountain-accent-<hex>` keeps working.
 - **Command palette entries:** toggle the ambient animation, toggle ravens and the dragon, cycle backdrop dimming, wake the dragon, send a flock of ravens.
@@ -82,7 +82,7 @@ Built against the Hermes Desktop plugin SDK (`THEMES_AREA`, `CHAT_OVERLAY_AREA`,
 The desktop half now stays on SDK-owned surfaces. It no longer adds elements to the app document, no longer queries the composer or the empty-chat markup, and no longer watches the document for changes.
 
 - The backdrop moved into the theme's `customCSS` (root and body pseudo-elements, scoped to the theme selector).
-- The creatures, fireflies and composer embers moved into the SDK's chat overlay (`CHAT_OVERLAY_AREA`), which supplies the composer position, the busy state and the landing state.
+- The creatures, fireflies and composer embers moved into the SDK's chat overlay (`CHAT_OVERLAY_AREA`), which supplies the composer position, the busy state and the landing state. Inside a chat the theme CSS lowers that layer (it matches only the plugin's own `data-mtn-layer` marker) so they draw behind the text; on the landing screen it stays on top, because the painted peak is a button there.
 - The dimming level and the landing screen are applied by re-registering the theme, not by reading the page.
 - On a Desktop that predates the chat overlay the plugin still paints the full backdrop; only the moving creatures and embers are skipped.
-- Not carried over: the pointer parallax of the painting, clicking anywhere on the landing screen to send ravens (use the command palette), and the frosted blur behind the sidebar and the composer (it needed the app's own markup; the sidebar keeps its translucent veil and the composer keeps a soft forge glow along its top edge).
+- Not carried over: the pointer parallax of the painting, clicking anywhere on the landing screen to send ravens, clicking the peak inside an open chat (use the command palette for both), and the frosted blur behind the sidebar and the composer (it needed the app's own markup; the sidebar keeps its translucent veil and the composer keeps a soft forge glow along its top edge).
