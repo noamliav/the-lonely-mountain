@@ -1,24 +1,38 @@
 /**
  * The Lonely Mountain (`lonely-mountain`): an animated mountain-at-dusk theme for Hermes Desktop.
  *
- * Behind the window sits a full-bleed painting of the Lonely Mountain at twilight (embedded WebP,
- * zero network requests), brought to life with:
- *   - slow parallax drift and a breathing sunset glow on the horizon and alpenglow on the peak,
- *   - twinkling stars, drifting valley mist, flickering lights in a lakeside town,
- *   - fireflies and embers in the foreground grass that part around the cursor,
- *   - flocks of ravens crossing the sky,
- *   - the dragon: wakes on demand (click the peak on the landing screen, or the command palette) and
- *     rarely on his own; he flies across the sky and breathes fire.
+ * Everything runs on SDK-owned surfaces. The plugin adds no element to the app document, runs no
+ * `document.querySelector` or `closest()` against the app's markup, and watches no DOM mutations.
  *
- * Composer: typing releases rising embers from the top edge of the message box, Enter bursts.
+ *   - THEMES_AREA  one theme (two palettes). Its `customCSS` paints the whole backdrop from the
+ *                  theme's own selector, using the root and body pseudo-elements:
+ *                    the painting with a slow parallax drift and a dimming scrim,
+ *                    a breathing sunset glow and alpenglow on the peak,
+ *                    twinkling stars and flickering lakeside town lights,
+ *                    drifting valley mist.
+ *                  The textures for glow, stars, lights and mist are drawn once at load on
+ *                  off-screen canvases from fixed seeds, so there is still no network request.
+ *   - CHAT_OVERLAY_AREA  the SDK's clipped, click-through layer over a chat draws what has to move
+ *                  freely: fireflies and embers that part around the cursor, flocks of ravens, the
+ *                  dragon with its fire, and the embers that rise from the top edge of the composer
+ *                  while you type (a burst when a message goes out). The layer tells the plugin
+ *                  where the composer is and whether the chat is on its landing screen, so nothing
+ *                  has to look for them in the page.
+ *   - PALETTE_AREA five command-palette entries.
  *
  * Dark mode = "Dusk over the Mountain". Light mode = "Old Map" (parchment wash over the painting).
- *
- * Built against Hermes Desktop's plugin SDK: THEMES_AREA + PALETTE_AREA. Honors
- * prefers-reduced-motion, document.hidden, an idle lull, and light/dark switching.
+ * Honors prefers-reduced-motion, a hidden or unfocused window, and an idle lull.
  */
 
-import { PALETTE_AREA, THEMES_AREA } from '@hermes/plugin-sdk'
+import * as sdk from '@hermes/plugin-sdk'
+import { useEffect, useRef, useState } from 'react'
+import { jsx, jsxs } from 'react/jsx-runtime'
+
+const { PALETTE_AREA, THEMES_AREA } = sdk
+// Looked up by name so a Desktop that predates the overlay area still gets the full backdrop.
+const OVERLAY_AREA = sdk.CHAT_OVERLAY_AREA
+const useChatOverlay = sdk.useChatOverlay
+const useTheme = sdk.useTheme
 
 const PLUGIN = { id: 'lonely-mountain', name: 'The Lonely Mountain' }
 // Theme name used by `/skin <name>`. Must match folder/id and never collide with ~/.hermes/skins/*.yaml.
@@ -40,31 +54,28 @@ const DRAGON_MOUTHS = [
 
 // Accent-retint-safe selector matching the base theme or `lonely-mountain-accent-<hex>`.
 const T = `:root:is([data-hermes-theme="${NAME}"], [data-hermes-theme^="${NAME}-accent-"])`
-const isMountain = name => name === NAME || name.startsWith(`${NAME}-accent-`)
-
-const EMPTY_MARK = '[data-slot="aui_intro"], [data-chat-landing="true"]'
-const COMPOSER = '[data-slot="composer-surface"]'
-const INTERACTIVE =
-  'button, a, input, textarea, select, [contenteditable], [role="button"], ' +
-  '[data-slot="composer-surface"], [data-slot="sidebar"], [data-slot="global-nav"]'
+const isMountain = name => typeof name === 'string' && (name === NAME || name.startsWith(`${NAME}-accent-`))
 
 /* ── Configuration ───────────────────────────────────────────────────────── */
 
 const MTN = {
   fps: 30,
-  lull: 60, // seconds without input before pausing ambient animation; 0 = never
+  lull: 60, // seconds without input before pausing the overlay animation; 0 = never
   lullAway: 6, // same when Hermes Desktop is unfocused
   starCount: 110,
   moteCount: 46,
   townLights: 34,
   ravenEvery: [16, 38], // seconds between raven flocks
   dragonEvery: [55, 110], // seconds between spontaneous dragon fly-bys
-  dragonFirst: 5, // seconds after load before dragon's first dramatic entrance
+  dragonFirst: 5, // seconds after load before the dragon's first dramatic entrance
   dimLevels: [0.42, 0.58, 0.72], // photo darkening while chatting (landing screen is always bright)
-  landingDim: 0.14
+  landingDim: 0.14,
+  // The overlay sits above the transcript, so inside a chat the moving things are drawn lighter
+  // than they were behind the text. On the landing screen nothing is lowered.
+  chatAlpha: { motes: 0.45, ravens: 0.6, dragon: 0.34, dragonCalled: 0.6 }
 }
 
-// Anchors in the source painting, normalised 0..1 (so overlays follow the parallax drift).
+// Anchors in the source painting, normalised 0..1 (so overlays follow the painting).
 const ANCHOR = {
   peak: { x: 0.622, y: 0.235 },
   town: { x: 0.495, y: 0.595 },
@@ -90,14 +101,74 @@ function mulberry32(seed) {
   }
 }
 
-/* ── Sprites ─────────────────────────────────────────────────────────────── */
+/* ── Painting geometry (the CSS backdrop and the overlay agree on it) ────── */
+
+const ZOOM = 1.075
+// On narrow windows (phone, tall pane) the crop steers toward the peak. The CSS cannot divide two
+// lengths, so the steering is quantised to these aspect-ratio steps and mirrored in a media query
+// per step.
+const STEER = [
+  [1.666, 0],
+  [1.441, 0.25],
+  [1.216, 0.5],
+  [0.991, 0.75]
+]
+
+const steerAt = aspect => {
+  for (const [from, k] of STEER) {
+    if (aspect >= from) {
+      return k
+    }
+  }
+
+  return 1
+}
+
+// Where the peak sits in window coordinates (drift ignored: it is about 1% of the width).
+function peakInWindow(W, H) {
+  const s = Math.max(W / IMG_W, H / IMG_H) * ZOOM
+  const extra = IMG_W * s - W
+  const centre = -extra / 2
+  const toPeak = clamp(W / 2 - ANCHOR.peak.x * IMG_W * s, -extra, 0)
+  const ox = lerp(centre, toPeak, steerAt(W / H))
+  const oy = (H - IMG_H * s) / 2
+
+  return { x: ox + ANCHOR.peak.x * IMG_W * s, y: oy + ANCHOR.peak.y * IMG_H * s }
+}
+
+/* ── Textures (drawn once, off-screen, from fixed seeds) ─────────────────── */
+
+const TEX_W = 1920
+const TEX_H = 1080
+
+const makeCanvas = (w, h) => {
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+
+  return c
+}
+
+const toURL = c => {
+  try {
+    return c.toDataURL('image/webp', 0.9)
+  } catch {
+    return ''
+  }
+}
+
+function glow(c, x, y, r, rgb, a) {
+  const g = c.createRadialGradient(x, y, 0, x, y, r)
+  g.addColorStop(0, `rgba(${rgb},${a})`)
+  g.addColorStop(1, `rgba(${rgb},0)`)
+  c.fillStyle = g
+  c.fillRect(x - r, y - r, r * 2, r * 2)
+}
 
 // Seamlessly tiling soft mist strip (blobs are replicated at +-width so the wrap has no seam).
 function makeMistSprite(seed, w = 1024, h = 240) {
   const rng = mulberry32(seed)
-  const c = document.createElement('canvas')
-  c.width = w
-  c.height = h
+  const c = makeCanvas(w, h)
   const g = c.getContext('2d')
 
   if (!g) {
@@ -134,205 +205,18 @@ function makeMistSprite(seed, w = 1024, h = 240) {
   return c
 }
 
-// Organic multi-lobed cloud puff sprite used for billowing dragon smoke and roaring flames.
-function makePuffSprite(seed, rgb, size = 128) {
-  const rng = mulberry32(seed)
-  const c = document.createElement('canvas')
-  c.width = size
-  c.height = size
-  const g = c.getContext('2d')
-  if (!g) {
-    return c
+let textures = null
+
+function getTextures() {
+  if (textures) {
+    return textures
   }
-  const mid = size / 2
-  for (let i = 0; i < 14; i++) {
-    const ang = rng() * 6.2832
-    const dist = rng() * size * 0.18
-    const r = size * (0.16 + rng() * 0.2)
-    const x = mid + Math.cos(ang) * dist
-    const y = mid + Math.sin(ang) * dist
-    const grad = g.createRadialGradient(x, y, 0, x, y, r)
-    grad.addColorStop(0, `rgba(${rgb},0.34)`)
-    grad.addColorStop(0.55, `rgba(${rgb},0.16)`)
-    grad.addColorStop(1, `rgba(${rgb},0)`)
-    g.fillStyle = grad
-    g.fillRect(x - r, y - r, r * 2, r * 2)
-  }
-  return c
-}
-
-/* ── Drawing helpers ─────────────────────────────────────────────────────── */
-
-function glow(c, x, y, r, rgb, a) {
-  const g = c.createRadialGradient(x, y, 0, x, y, r)
-  g.addColorStop(0, `rgba(${rgb},${a})`)
-  g.addColorStop(1, `rgba(${rgb},0)`)
-  c.fillStyle = g
-  c.fillRect(x - r, y - r, r * 2, r * 2)
-}
-
-// A raven: swept wings with a flap value in [-1, 1].
-function drawRaven(c, x, y, size, flap, dir, color) {
-  const tipY = -size * 0.7 * flap
-  const lift = size * 0.32
-
-  c.save()
-  c.translate(x, y)
-  c.scale(dir, 1)
-  c.fillStyle = color
-  c.beginPath()
-  c.moveTo(-size, tipY + size * 0.18)
-  c.quadraticCurveTo(-size * 0.5, tipY * 0.25 - lift, 0, -size * 0.05)
-  c.quadraticCurveTo(size * 0.5, tipY * 0.25 - lift, size, tipY + size * 0.18)
-  c.quadraticCurveTo(size * 0.5, tipY * 0.1 + size * 0.14, size * 0.14, size * 0.16)
-  c.lineTo(size * 0.34, size * 0.12)
-  c.lineTo(size * 0.12, size * 0.26)
-  c.quadraticCurveTo(-size * 0.5, tipY * 0.1 + size * 0.14, -size, tipY + size * 0.18)
-  c.closePath()
-  c.fill()
-  c.restore()
-}
-
-// Animated dragon (painted 4-frame wingbeat strip) + screen-blended VFX fire plate.
-function drawDragon(c, d, S, t, dark, spriteImg, fireImg) {
-  const fade = d.fade ?? 1
-  const drawW = S * 4.5
-  const drawH = drawW * (DRAGON_FH / DRAGON_FW)
-  const beat = ((t * 5.2 + d.phase) % 4 + 4) % 4
-  const f0 = Math.floor(beat) % 4
-  const bob = Math.sin((beat / 4) * Math.PI * 2) * S * 0.07
-  const pitch = clamp(d.pitch ?? 0, -0.2, 0.2)
-  const firePower = d.firePower ?? 0
-
-  const [m0x, m0y] = DRAGON_MOUTHS[f0]
-  const mxLocal = (m0x - 0.5) * drawW
-  const myLocal = (m0y - 0.5) * drawH
-
-  c.save()
-  c.translate(d.x, d.y + bob)
-  c.scale(d.dir, 1)
-  c.rotate(pitch)
-
-  // Warm atmospheric twilight glow on the clouds around the dragon when it breathes fire
-  if (firePower > 0.01) {
-    c.globalCompositeOperation = 'screen'
-    c.globalAlpha = fade * firePower * (dark ? 0.34 : 0.16)
-    glow(c, mxLocal + drawW * 0.28, myLocal + drawH * 0.06, drawW * 0.72, '255,105,28', 1)
-    c.globalCompositeOperation = 'source-over'
-  }
-
-  // Crisp single-frame photorealistic wyvern sprite
-  if (spriteImg && spriteImg.complete && spriteImg.naturalWidth > 0) {
-    c.imageSmoothingEnabled = true
-    c.imageSmoothingQuality = 'high'
-    c.globalAlpha = fade
-    c.drawImage(spriteImg, f0 * DRAGON_FW, 0, DRAGON_FW, DRAGON_FH, -drawW / 2, -drawH / 2, drawW, drawH)
-  }
-
-  // Molten furnace glow inside jaws + warm bounce light on throat/neck scales
-  c.globalCompositeOperation = dark ? 'screen' : 'source-over'
-  const throatR = drawW * (0.032 + 0.042 * firePower)
-  const throatA = fade * (0.34 + 0.62 * firePower)
-  glow(c, mxLocal - drawW * 0.03, myLocal + drawH * 0.02, throatR * 2.4, '255,96,22', throatA * 0.55)
-  glow(c, mxLocal, myLocal, throatR, '255,232,148', throatA * 0.92)
-
-  // Photorealistic VFX roaring flame jet (Screen-blended pure-black plate, zero seams!)
-  if (firePower > 0.02 && fireImg && fireImg.complete && fireImg.naturalWidth > 0) {
-    const pulse = 0.92 + 0.14 * Math.sin(t * 21 + d.phase) + 0.08 * Math.cos(t * 33)
-    const jetLen = drawW * (0.45 + 0.68 * firePower) * pulse
-    const jetH = jetLen * 0.46 * (0.94 + 0.12 * Math.sin(t * 17))
-    const flipY = Math.sin(t * 14 + d.phase) > 0 ? 1 : -1
-
-    c.save()
-    c.translate(mxLocal - drawW * 0.008, myLocal)
-    c.rotate(0.08 + 0.03 * Math.sin(t * 11))
-    c.globalCompositeOperation = 'screen'
-    c.globalAlpha = fade * Math.min(1, firePower * 1.15)
-    c.drawImage(fireImg, 0, -jetH / 2, jetLen, jetH)
-    // Secondary roaring inner turbulence pass (flipped vertically & slightly shorter)
-    c.scale(1, flipY)
-    c.globalAlpha = fade * firePower * 0.58
-    c.drawImage(fireImg, -jetLen * 0.02, -jetH * 0.42, jetLen * 0.84, jetH * 0.84)
-    c.restore()
-  }
-
-  c.globalCompositeOperation = 'source-over'
-  c.restore()
-
-  const cp = Math.cos(pitch)
-  const sp = Math.sin(pitch)
-  const rx = mxLocal * cp - myLocal * sp
-  const ry = mxLocal * sp + myLocal * cp
-
-  return { x: d.x + d.dir * rx, y: d.y + bob + ry }
-}
-
-/* ── Stage (back canvas + front spark canvas) ────────────────────────────── */
-
-function createStage(initial) {
-  const root = document.documentElement
-  const motion = window.matchMedia('(prefers-reduced-motion: reduce)')
-
-  const back = document.createElement('div')
-  back.setAttribute('aria-hidden', 'true')
-  back.dataset.lonelyMountainStage = ''
-  back.style.cssText = 'position:fixed;inset:0;z-index:-1;pointer-events:none;overflow:hidden;background-color:var(--ui-bg-chrome);'
-
-  const bgCanvas = document.createElement('canvas')
-  bgCanvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;'
-  back.append(bgCanvas)
-
-  const front = document.createElement('canvas')
-  front.setAttribute('aria-hidden', 'true')
-  front.dataset.lonelyMountainFront = ''
-  front.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:45;pointer-events:none;'
-
-  const bg = bgCanvas.getContext('2d')
-  const fg = front.getContext('2d')
-
-  if (!bg || !fg) {
-    back.remove()
-
-    return { refresh() {}, setAnimate() {}, setCreatures() {}, setDim() {}, wakeDragon() {}, sendRavens() {}, destroy() {} }
-  }
-
-  document.body.prepend(back)
-  document.body.append(front)
-
-  let W = window.innerWidth
-  let H = window.innerHeight
-  let dpr = Math.min(1.5, window.devicePixelRatio || 1)
-  let dark = root.classList.contains('dark')
-  let landing = false
-  let running = false
-  let animateEnabled = initial.animate
-  let creatures = initial.creatures
-  let dimIndex = initial.dim
-  let seen = performance.now()
-  let focused = document.hasFocus()
-  let raf = 0
-  let lastFrame = 0
-  let clock = rand(0, 60)
-  let dimLevel = MTN.landingDim
-  let landingCheck = 0
-  let destroyed = false
-  let bgImg = null
-  let dragonImg = null
-  let fireImg = null
-  let lastM = null
-  let nextRaven = rand(3, 6)
-  let nextDragon = MTN.dragonFirst ?? 5
-
-  const pointer = { x: -999, y: -999, nx: 0, ny: 0, px: 0, py: 0 }
-  const birds = []
-  const fire = []
-  const smoke = []
-  const sparks = []
-  const ripples = []
-  let dragon = null
 
   const rng = mulberry32(1937)
 
+  // Stars: same seed and draw order as ever, so they sit where they always sat.
+  const starsC = makeCanvas(TEX_W, TEX_H)
+  const sg = starsC.getContext('2d')
   const stars = []
 
   while (stars.length < MTN.starCount) {
@@ -346,7 +230,7 @@ function createStage(initial) {
     }
 
     const weight = clamp((nx - 0.35) * 1.5, 0, 1) * (1 - ny / 0.42) + 0.12
-    stars.push({ nx, ny, r: 0.5 + rng() * 0.9, ph: rng() * 6.28, sp: 0.6 + rng() * 1.6, a: 0.35 + rng() * 0.6, w: weight })
+    stars.push({ nx, ny, r: 0.5 + rng() * 0.9, a: 0.35 + rng() * 0.6, w: weight, ph: rng() * 6.28, sp: 0.6 + rng() * 1.6 })
   }
 
   const lights = []
@@ -362,805 +246,245 @@ function createStage(initial) {
     })
   }
 
-  const motes = []
-
-  const seedMote = (fresh = false) => ({
-    x: rand(0, W),
-    y: fresh ? rand(H * 0.55, H) : H + rand(4, 40),
-    vx: rand(-6, 6),
-    vy: -rand(3, 11),
-    ph: rand(0, 6.28),
-    sp: rand(0.7, 2.2),
-    sz: rand(0.9, 2.1),
-    ember: Math.random() < 0.3
-  })
-
-  for (let i = 0; i < MTN.moteCount; i++) {
-    motes.push(seedMote(true))
-  }
-
-  const smokeSprite = makePuffSprite(71, '16,12,16', 128)
-  const flameOuterSprite = makePuffSprite(73, '230,68,18', 128)
-  const flameCoreSprite = makePuffSprite(79, '255,212,96', 128)
-
-  const mist = [
-    { sprite: makeMistSprite(11), y: 0.505, speed: 5, alpha: 0.2, span: 1.25 },
-    { sprite: makeMistSprite(23), y: 0.565, speed: 9, alpha: 0.16, span: 1.1 },
-    { sprite: makeMistSprite(37), y: 0.625, speed: 14, alpha: 0.14, span: 1.0 },
-    { sprite: makeMistSprite(41), y: 0.7, speed: 21, alpha: 0.1, span: 0.9 }
-  ]
-
-  const img = new Image()
-  img.decoding = 'async'
-  img.onload = () => {
-    bgImg = img
-    paintOnce()
-  }
-  img.src = BG_DATA_URI
-
-  const sImg = new Image()
-  sImg.decoding = 'async'
-  sImg.onload = () => {
-    dragonImg = sImg
-  }
-  sImg.src = DRAGON_DATA_URI
-
-  const fImg = new Image()
-  fImg.decoding = 'async'
-  fImg.onload = () => {
-    fireImg = fImg
-  }
-  fImg.src = DRAGON_FIRE_URI
-
-  const sizeCanvas = () => {
-    W = window.innerWidth
-    H = window.innerHeight
-    dpr = Math.min(1.5, window.devicePixelRatio || 1)
-
-    for (const cv of [bgCanvas, front]) {
-      cv.width = Math.max(1, Math.round(W * dpr))
-      cv.height = Math.max(1, Math.round(H * dpr))
-    }
-  }
-
-  sizeCanvas()
-
-  const layout = t => {
-    const zoom = 1.075 + 0.012 * Math.sin(t * 0.045)
-    const s = Math.max(W / IMG_W, H / IMG_H) * zoom
-
-    pointer.px += (pointer.nx - pointer.px) * 0.04
-    pointer.py += (pointer.ny - pointer.py) * 0.04
-
-    const dx = Math.sin(t * 0.031) * W * 0.011 - pointer.px * W * 0.012
-    const dy = Math.cos(t * 0.023) * H * 0.008 - pointer.py * H * 0.008
-
-    // Centre crop on wide windows; on narrow ones (phone, tall pane) steer the crop toward the peak.
-    const extra = IMG_W * s - W
-    let base = -extra / 2
-
-    if (extra > 0) {
-      const k = clamp((IMG_W / IMG_H - W / H) / 0.9, 0, 1)
-      base = lerp(base, clamp(W / 2 - ANCHOR.peak.x * IMG_W * s, -extra, 0), k)
+  if (sg) {
+    for (const s of stars) {
+      // Each star keeps the brightness it had at a random moment of its own twinkle.
+      const a = s.a * s.w * (0.3 + 0.7 * (0.5 + 0.5 * Math.sin(s.ph))) * 0.9
+      sg.fillStyle = `rgba(255,244,228,${a})`
+      sg.beginPath()
+      sg.arc(s.nx * TEX_W, s.ny * TEX_H, s.r * 1.15, 0, 6.2832)
+      sg.fill()
     }
 
-    const ox = extra > 0 ? clamp(base + dx, -extra, 0) : base + dx
+    for (const l of lights) {
+      const a = 0.45 + 0.5 * (0.5 + 0.5 * Math.sin(l.ph))
+      const x = l.nx * TEX_W
+      const y = l.ny * TEX_H
+      glow(sg, x, y, l.r * 5, '255,190,110', a * 0.5)
+      sg.fillStyle = `rgba(255,226,170,${a})`
+      sg.beginPath()
+      sg.arc(x, y, l.r * 0.7, 0, 6.2832)
+      sg.fill()
+    }
 
-    return { s, ox, oy: (H - IMG_H * s) / 2 + dy }
+    glow(sg, ANCHOR.tower.x * TEX_W, ANCHOR.tower.y * TEX_H, TEX_W * 0.012, '255,214,150', 0.55)
   }
 
-  const X = (m, nx) => m.ox + nx * IMG_W * m.s
-  const Y = (m, ny) => m.oy + ny * IMG_H * m.s
+  // Glow: sunset on the horizon, alpenglow on the peak, the town's warm haze (at their brightest).
+  const glowC = makeCanvas(TEX_W / 2, TEX_H / 2)
+  const gg = glowC.getContext('2d')
 
-  /* ── Spawners ──────────────────────────────────────────────────────────── */
-
-  const spawnFlock = () => {
-    const dir = Math.random() < 0.5 ? 1 : -1
-    const n = 3 + Math.floor(Math.random() * 5)
-    const y0 = H * rand(0.09, 0.34)
-    const speed = rand(34, 58) * clamp(W / 1500, 0.7, 1.5)
-    const size = rand(5.5, 8.5) * clamp(W / 1500, 0.75, 1.5)
-    const startX = dir === 1 ? -50 : W + 50
-
-    for (let i = 0; i < n; i++) {
-      const wing = Math.ceil(i / 2) * (i % 2 ? 1 : -1)
-      birds.push({
-        x: startX - dir * Math.abs(wing) * rand(20, 30) - dir * rand(0, 10),
-        y: y0 + wing * rand(9, 14),
-        vx: dir * speed * rand(0.94, 1.06),
-        size: size * rand(0.8, 1.2),
-        ph: rand(0, 6.28),
-        fs: rand(5.5, 8.5),
-        bob: rand(0, 6.28),
-        dir
-      })
-    }
+  if (gg) {
+    gg.scale(0.5, 0.5)
+    const win = TEX_W / ZOOM
+    glow(gg, ANCHOR.sunset.x * TEX_W, ANCHOR.sunset.y * TEX_H, win * 0.46, '255,160,80', 0.13)
+    glow(gg, ANCHOR.peak.x * TEX_W, (ANCHOR.peak.y + 0.05) * TEX_H, win * 0.14, '255,196,130', 0.1)
+    glow(gg, ANCHOR.town.x * TEX_W, ANCHOR.town.y * TEX_H, win * 0.06, '255,176,96', 0.11)
   }
 
-  const wakeDragon = (fromPeak = false) => {
-    if (dragon) {
-      return
-    }
+  // Mist: the four valley bands in one texture that tiles at its own width, so the CSS can slide
+  // it a full tile per loop with no seam.
+  const mistC = makeCanvas(TEX_W / 2, TEX_H / 2)
+  const mg = mistC.getContext('2d')
 
-    if (!lastM) {
-      lastM = layout(clock)
-    }
+  if (mg) {
+    const bands = [
+      { seed: 11, y: 0.505, alpha: 0.2, tiles: 1 },
+      { seed: 23, y: 0.565, alpha: 0.16, tiles: 1 },
+      { seed: 37, y: 0.625, alpha: 0.14, tiles: 2 },
+      { seed: 41, y: 0.7, alpha: 0.1, tiles: 1 }
+    ]
 
-    const px = X(lastM, ANCHOR.peak.x)
-    const py = Y(lastM, ANCHOR.peak.y)
-    // From the peak he flies toward the wider side of the sky, so the whole crossing stays on screen.
-    const dir = fromPeak ? (px < W / 2 ? 1 : -1) : Math.random() < 0.5 ? 1 : -1
+    for (const b of bands) {
+      const sprite = makeMistSprite(b.seed)
+      const w = mistC.width / b.tiles
+      const h = w * (sprite.height / sprite.width)
+      mg.globalAlpha = b.alpha * 0.85
 
-    dragon = {
-      t: 0,
-      life: fromPeak ? 13 : 11,
-      dir,
-      phase: rand(0, 6.28),
-      x0: fromPeak ? px : dir === 1 ? -W * 0.25 : W * 1.25,
-      y0: fromPeak ? py - H * 0.03 : H * rand(0.14, 0.22),
-      x1: dir === 1 ? W * 1.25 : -W * 0.25,
-      y1: H * rand(0.13, 0.18),
-      sc0: fromPeak ? 0.28 : 0.68,
-      sc1: fromPeak ? 1.05 : 0.96,
-      x: 0,
-      y: 0,
-      bred: false,
-      mouth: null
-    }
-
-    wake()
-    start()
-  }
-
-  const sendRavens = () => {
-    spawnFlock()
-    wake()
-    start()
-  }
-
-  const spawnSparks = (n, burst = false) => {
-    const el = document.querySelector(COMPOSER)
-
-    if (!el) {
-      return
-    }
-
-    const r = el.getBoundingClientRect()
-
-    if (r.width < 40) {
-      return
-    }
-
-    for (let i = 0; i < n && sparks.length < 160; i++) {
-      sparks.push({
-        x: rand(r.left + r.width * 0.06, r.right - r.width * 0.06),
-        y: r.top + 2,
-        vx: rand(burst ? -46 : -14, burst ? 46 : 14),
-        vy: -rand(burst ? 50 : 28, burst ? 130 : 78),
-        life: 0,
-        max: rand(0.9, 1.9),
-        sz: rand(1.3, 2.9)
-      })
-    }
-
-    wake()
-    start()
-  }
-
-  /* ── Update + draw ─────────────────────────────────────────────────────── */
-
-  const update = dt => {
-    clock += dt
-
-    if ((landingCheck -= dt) <= 0) {
-      landingCheck = 0.25
-      landing = Boolean(document.querySelector(EMPTY_MARK))
-    }
-
-    const targetDim = landing ? MTN.landingDim : MTN.dimLevels[dimIndex] ?? 0.58
-    dimLevel += (targetDim - dimLevel) * Math.min(1, dt * 3)
-
-    if (creatures) {
-      if ((nextRaven -= dt) <= 0) {
-        spawnFlock()
-        nextRaven = rand(...MTN.ravenEvery)
-      }
-
-      if ((nextDragon -= dt) <= 0 && !dragon) {
-        wakeDragon(false)
-        nextDragon = MTN.dragonEvery[0] ? rand(...MTN.dragonEvery) : Infinity
+      for (let i = 0; i < b.tiles; i++) {
+        mg.drawImage(sprite, i * w, b.y * mistC.height - h / 2, w, h)
       }
     }
 
-    for (let i = birds.length - 1; i >= 0; i--) {
-      const b = birds[i]
-      b.x += b.vx * dt
-      b.y += Math.sin(clock * 0.8 + b.bob) * 6 * dt
-
-      if ((b.dir === 1 && b.x > W + 90) || (b.dir === -1 && b.x < -90)) {
-        birds.splice(i, 1)
-      }
-    }
-
-    for (const m of motes) {
-      m.x += (m.vx + Math.sin(clock * 0.6 + m.ph) * 7) * dt
-      m.y += m.vy * dt
-
-      const ddx = m.x - pointer.x
-      const ddy = m.y - pointer.y
-      const d2 = ddx * ddx + ddy * ddy
-
-      if (d2 < 130 * 130 && d2 > 1) {
-        const d = Math.sqrt(d2)
-        const push = ((130 - d) / 130) * 70 * dt
-        m.x += (ddx / d) * push
-        m.y += (ddy / d) * push
-      }
-
-      if (m.y < H * 0.5 || m.x < -20 || m.x > W + 20) {
-        Object.assign(m, seedMote(false))
-      }
-    }
-
-    if (dragon) {
-      const prevX = dragon.x
-      const prevY = dragon.y
-      dragon.t += dt
-      const u = clamp(dragon.t / dragon.life, 0, 1)
-      const e = smooth(u)
-      dragon.x = lerp(dragon.x0, dragon.x1, u ** 1.08)
-      dragon.y = lerp(dragon.y0, dragon.y1, e) + Math.sin(u * Math.PI * 3) * H * 0.024
-      dragon.sc = lerp(dragon.sc0, dragon.sc1, Math.min(1, u * 1.55))
-      if (dragon.t > dt * 1.5) {
-        const vx = Math.abs(dragon.x - prevX)
-        const vy = dragon.y - prevY
-        const targetPitch = clamp(Math.atan2(vy, vx + 4) * 0.55, -0.18, 0.18)
-        dragon.pitch = lerp(dragon.pitch ?? 0, targetPitch, 0.18)
-      }
-      // Throat pre-heat -> full fire stream -> cool down
-      const fireEnv = u > 0.25 && u < 0.72
-        ? smooth(clamp((u - 0.25) / 0.08, 0, 1)) * smooth(clamp((0.72 - u) / 0.08, 0, 1))
-        : 0
-      dragon.firePower = fireEnv
-
-      if (dragon.mouth && u > 0.28 && u < 0.68) {
-        const sc = Math.max(0.6, dragon.sc)
-        // Sharp glowing embers & cinders spinning out of the photorealistic VFX flame cone
-        for (let k = 0; k < 4 && fire.length < 180; k++) {
-          fire.push({
-            x: dragon.mouth.x + dragon.dir * rand(18, 120) * sc,
-            y: dragon.mouth.y + rand(-12, 18) * sc,
-            vx: dragon.dir * rand(180, 420) * sc,
-            vy: rand(-55, 65) * sc,
-            life: 0,
-            max: rand(0.5, 1.3),
-            r: rand(1.1, 2.7) * sc,
-            spark: true
-          })
-        }
-      }
-
-      if (u >= 1) {
-        dragon = null
-      }
-    }
-
-    for (let i = smoke.length - 1; i >= 0; i--) {
-      const sm = smoke[i]
-      sm.life += dt
-      sm.x += sm.vx * dt
-      sm.y += sm.vy * dt
-      sm.rot = (sm.rot ?? 0) + (sm.vrot ?? 0) * dt
-      sm.vx *= 0.96
-      sm.vy -= 5 * dt
-      if (sm.life >= sm.max) {
-        smoke.splice(i, 1)
-      }
-    }
-
-    for (let i = fire.length - 1; i >= 0; i--) {
-      const f = fire[i]
-      f.life += dt
-      f.x += f.vx * dt
-      f.y += f.vy * dt
-      f.rot = (f.rot ?? 0) + (f.vrot ?? 0) * dt
-      f.vx *= f.spark ? 0.972 : 0.975
-      f.vy += (f.spark ? 26 : -14) * dt
-
-      if (f.life >= f.max) {
-        fire.splice(i, 1)
-      }
-    }
-
-    for (let i = sparks.length - 1; i >= 0; i--) {
-      const s = sparks[i]
-      s.life += dt
-      s.x += s.vx * dt + Math.sin(clock * 4 + i) * 6 * dt
-      s.y += s.vy * dt
-      s.vy *= 0.992
-
-      if (s.life >= s.max) {
-        sparks.splice(i, 1)
-      }
-    }
-
-    for (let i = ripples.length - 1; i >= 0; i--) {
-      ripples[i].life += dt
-
-      if (ripples[i].life > 1.6) {
-        ripples.splice(i, 1)
-      }
-    }
+    mg.globalAlpha = 1
   }
 
-  const drawBack = () => {
-    const m = layout(clock)
-    lastM = m
-    const sw = IMG_W * m.s
-    const sh = IMG_H * m.s
-    const breathe = 0.5 + 0.5 * Math.sin(clock * 0.33)
-    const breathe2 = 0.5 + 0.5 * Math.sin(clock * 0.21 + 1.3)
+  textures = { stars: toURL(starsC), glow: toURL(glowC), mist: toURL(mistC) }
 
-    bg.setTransform(dpr, 0, 0, dpr, 0, 0)
-    bg.globalCompositeOperation = 'source-over'
-    bg.globalAlpha = 1
-    bg.fillStyle = dark ? '#0f1224' : '#f3eadb'
-    bg.fillRect(0, 0, W, H)
-
-    if (bgImg) {
-      bg.drawImage(bgImg, m.ox, m.oy, sw, sh)
-    }
-
-    // Scrim: keeps chat text readable; lifts on the landing screen so the painting shows.
-    if (dark) {
-      const g = bg.createLinearGradient(0, 0, 0, H)
-      g.addColorStop(0, `rgba(8,10,24,${dimLevel * 0.85})`)
-      g.addColorStop(0.5, `rgba(8,10,24,${dimLevel})`)
-      g.addColorStop(1, `rgba(8,10,24,${Math.min(0.92, dimLevel * 1.15)})`)
-      bg.fillStyle = g
-      bg.fillRect(0, 0, W, H)
-
-      const v = bg.createRadialGradient(W / 2, H * 0.45, Math.min(W, H) * 0.35, W / 2, H * 0.45, Math.max(W, H) * 0.75)
-      v.addColorStop(0, 'rgba(6,8,20,0)')
-      v.addColorStop(1, 'rgba(6,8,20,0.5)')
-      bg.fillStyle = v
-      bg.fillRect(0, 0, W, H)
-    } else {
-      bg.fillStyle = `rgba(243,234,219,${0.52 + dimLevel * 0.42})`
-      bg.fillRect(0, 0, W, H)
-    }
-
-    if (dark) {
-      bg.globalCompositeOperation = 'lighter'
-
-      glow(bg, X(m, ANCHOR.sunset.x), Y(m, ANCHOR.sunset.y), W * 0.46, '255,160,80', 0.07 + 0.06 * breathe)
-      glow(bg, X(m, ANCHOR.peak.x), Y(m, ANCHOR.peak.y + 0.05), W * 0.14, '255,196,130', 0.05 + 0.05 * breathe2)
-      glow(bg, X(m, ANCHOR.town.x), Y(m, ANCHOR.town.y), W * 0.06, '255,176,96', 0.07 + 0.04 * breathe)
-
-      for (const s of stars) {
-        const a = s.a * s.w * (0.3 + 0.7 * (0.5 + 0.5 * Math.sin(clock * s.sp + s.ph))) * (1 - dimLevel * 0.35)
-        bg.fillStyle = `rgba(255,244,228,${a})`
-        bg.beginPath()
-        bg.arc(X(m, s.nx), Y(m, s.ny), s.r, 0, 6.2832)
-        bg.fill()
-      }
-
-      for (const l of lights) {
-        const a = 0.45 + 0.5 * (0.5 + 0.5 * Math.sin(clock * l.sp + l.ph))
-        const x = X(m, l.nx)
-        const y = Y(m, l.ny)
-        glow(bg, x, y, l.r * m.s * 5, '255,190,110', a * 0.5)
-        bg.fillStyle = `rgba(255,226,170,${a})`
-        bg.beginPath()
-        bg.arc(x, y, l.r * m.s * 0.7, 0, 6.2832)
-        bg.fill()
-      }
-
-      glow(bg, X(m, ANCHOR.tower.x), Y(m, ANCHOR.tower.y), W * 0.012, '255,214,150', 0.4 + 0.3 * breathe2)
-    }
-
-    bg.globalCompositeOperation = 'source-over'
-
-    mist.forEach((L, i) => {
-      const w = sw * L.span
-      const h = w * (L.sprite.height / L.sprite.width)
-      const y0 = Y(m, L.y) - h / 2
-      const off = (clock * L.speed * m.s) % w
-      bg.globalAlpha = L.alpha * (0.8 + 0.2 * Math.sin(clock * 0.2 + i)) * (dark ? 1 : 0.7)
-
-      for (let x = m.ox - w + off; x < W; x += w) {
-        bg.drawImage(L.sprite, x, y0, w, h)
-      }
-    })
-
-    bg.globalAlpha = 1
-
-    const ravenColor = dark ? 'rgba(12,8,20,0.9)' : 'rgba(42,26,38,0.82)'
-
-    for (const b of birds) {
-      const flap = Math.sin(clock * b.fs + b.ph) * (0.62 + 0.38 * Math.sin(clock * 0.42 + b.ph))
-      drawRaven(bg, b.x, b.y, b.size, flap, b.dir, ravenColor)
-    }
-
-    for (const r of ripples) {
-      const u = r.life / 1.6
-      bg.strokeStyle = dark ? `rgba(255,200,120,${0.5 * (1 - u)})` : `rgba(160,90,30,${0.5 * (1 - u)})`
-      bg.lineWidth = 2 * (1 - u) + 0.5
-      bg.beginPath()
-      bg.arc(r.x, r.y, 10 + u * 90, 0, 6.2832)
-      bg.stroke()
-    }
-
-    if (smoke.length) {
-      bg.globalCompositeOperation = 'source-over'
-      for (const sm of smoke) {
-        const u = sm.life / sm.max
-        const a = Math.sin(u * Math.PI) * (dark ? 0.78 : 0.56)
-        const sz = sm.r * (1.2 + u * 2.1)
-        bg.save()
-        bg.translate(sm.x, sm.y)
-        bg.rotate(sm.rot ?? 0)
-        bg.globalAlpha = a
-        bg.drawImage(smokeSprite, -sz, -sz, sz * 2, sz * 2)
-        bg.restore()
-      }
-      bg.globalAlpha = 1
-    }
-
-    if (dragon) {
-      const S = Math.min(W, H) * 0.165 * (dragon.sc ?? 1)
-      const edge = clamp(Math.min(dragon.t, dragon.life - dragon.t) / 1.2, 0, 1)
-      dragon.fade = edge
-      dragon.mouth = drawDragon(bg, dragon, S, clock, dark, dragonImg, fireImg)
-    }
-
-    if (fire.length) {
-      bg.globalCompositeOperation = dark ? 'lighter' : 'source-over'
-      for (const f of fire) {
-        const u = f.life / f.max
-        const a = (1 - u) * (dark ? 0.92 : 0.65)
-        const rgb = u < 0.4 ? '255,222,126' : '255,112,38'
-        glow(bg, f.x, f.y, f.r * 3.4, rgb, a * 0.45)
-        bg.fillStyle = `rgba(${rgb},${a})`
-        bg.beginPath()
-        bg.arc(f.x, f.y, f.r * (1 - u * 0.5), 0, 6.2832)
-        bg.fill()
-      }
-      bg.globalCompositeOperation = 'source-over'
-    }
-
-    bg.globalCompositeOperation = dark ? 'lighter' : 'source-over'
-
-    for (const mo of motes) {
-      const a = (0.22 + 0.65 * (0.5 + 0.5 * Math.sin(clock * mo.sp + mo.ph))) * (dark ? 1 : 0.6)
-      const rgb = mo.ember ? '255,140,60' : dark ? '230,255,150' : '190,120,30'
-      glow(bg, mo.x, mo.y, mo.sz * 5, rgb, a * 0.55)
-      bg.fillStyle = `rgba(${rgb},${Math.min(1, a + 0.15)})`
-      bg.beginPath()
-      bg.arc(mo.x, mo.y, mo.sz * 0.7, 0, 6.2832)
-      bg.fill()
-    }
-
-    bg.globalCompositeOperation = 'source-over'
-  }
-
-  const drawFront = () => {
-    fg.setTransform(dpr, 0, 0, dpr, 0, 0)
-    fg.clearRect(0, 0, W, H)
-
-    if (!sparks.length) {
-      return
-    }
-
-    fg.globalCompositeOperation = dark ? 'lighter' : 'source-over'
-
-    for (const s of sparks) {
-      const u = s.life / s.max
-      const a = (1 - u) * (dark ? 0.9 : 0.7)
-      const rgb = u < 0.45 ? '255,214,140' : '255,120,50'
-      glow(fg, s.x, s.y, s.sz * 5, dark ? rgb : '200,110,40', a * 0.45)
-      fg.fillStyle = `rgba(${dark ? rgb : '190,100,30'},${a})`
-      fg.beginPath()
-      fg.arc(s.x, s.y, s.sz * (1 - u * 0.5), 0, 6.2832)
-      fg.fill()
-    }
-
-    fg.globalCompositeOperation = 'source-over'
-  }
-
-  const paintOnce = () => {
-    drawBack()
-    drawFront()
-  }
-
-  /* ── Loop control ──────────────────────────────────────────────────────── */
-
-  const busy = () => Boolean(dragon) || sparks.length > 0 || fire.length > 0 || smoke.length > 0 || ripples.length > 0
-
-  const frame = now => {
-    raf = 0
-
-    if (destroyed || !running) {
-      return
-    }
-
-    if (now - lastFrame < 1000 / MTN.fps - 2) {
-      raf = requestAnimationFrame(frame)
-
-      return
-    }
-
-    const dt = Math.min(0.1, (now - lastFrame) / 1000 || 0.033)
-    lastFrame = now
-
-    update(dt)
-    drawBack()
-    drawFront()
-
-    const lull = focused ? MTN.lull : MTN.lullAway
-
-    if (lull > 0 && (now - seen) / 1000 > lull && !busy()) {
-      running = false
-
-      return
-    }
-
-    raf = requestAnimationFrame(frame)
-  }
-
-  function start() {
-    if (running || destroyed || !animateEnabled || motion.matches || document.hidden) {
-      return
-    }
-
-    running = true
-    lastFrame = performance.now()
-    raf = requestAnimationFrame(frame)
-  }
-
-  function stopLoop() {
-    running = false
-    cancelAnimationFrame(raf)
-    raf = 0
-  }
-
-  function wake() {
-    seen = performance.now()
-  }
-
-  /* ── Events ────────────────────────────────────────────────────────────── */
-
-  const onMove = e => {
-    pointer.x = e.clientX
-    pointer.y = e.clientY
-    pointer.nx = e.clientX / Math.max(1, W) - 0.5
-    pointer.ny = e.clientY / Math.max(1, H) - 0.5
-    wake()
-    start()
-  }
-
-  const onDown = e => {
-    wake()
-    start()
-
-    if (!(e.target instanceof Element) || e.target.closest(INTERACTIVE)) {
-      return
-    }
-
-    if (!lastM) {
-      lastM = layout(clock)
-    }
-
-    const px = X(lastM, ANCHOR.peak.x)
-    const py = Y(lastM, ANCHOR.peak.y + 0.04)
-
-    // Clicking near the peak wakes the dragon anytime (even inside an active chat, not only on landing).
-    if (Math.hypot(e.clientX - px, e.clientY - py) < W * 0.14) {
-      wakeDragon(true)
-
-      return
-    }
-
-    if (!landing) {
-      return
-    }
-
-    ripples.push({ x: e.clientX, y: e.clientY, life: 0 })
-    spawnFlock()
-  }
-
-  const onInput = e => {
-    if (e.target instanceof Element && e.target.closest(COMPOSER)) {
-      spawnSparks(1 + (Math.random() < 0.4 ? 1 : 0))
-    }
-  }
-
-  const onKey = e => {
-    wake()
-    start()
-
-    if (e.key === 'Enter' && !e.shiftKey && e.target instanceof Element && e.target.closest(COMPOSER)) {
-      spawnSparks(26, true)
-    }
-  }
-
-  const onResize = () => {
-    sizeCanvas()
-    paintOnce()
-  }
-
-  const onVisibility = () => {
-    if (document.hidden) {
-      stopLoop()
-    } else {
-      wake()
-      start()
-    }
-  }
-
-  const onFocus = () => {
-    focused = true
-    wake()
-    start()
-  }
-
-  const onBlur = () => {
-    focused = false
-  }
-
-  const onMotion = () => {
-    if (motion.matches) {
-      stopLoop()
-      paintOnce()
-    } else {
-      start()
-    }
-  }
-
-  window.addEventListener('pointermove', onMove, { passive: true })
-  window.addEventListener('pointerdown', onDown, { passive: true })
-  document.addEventListener('input', onInput, true)
-  document.addEventListener('keydown', onKey, true)
-  window.addEventListener('resize', onResize)
-  document.addEventListener('visibilitychange', onVisibility)
-  window.addEventListener('focus', onFocus)
-  window.addEventListener('blur', onBlur)
-  motion.addEventListener?.('change', onMotion)
-
-  paintOnce()
-  start()
-
-  return {
-    refresh() {
-      const wasDark = dark
-      dark = root.classList.contains('dark')
-
-      if (wasDark !== dark) {
-        paintOnce()
-      }
-
-      wake()
-      start()
-    },
-    setAnimate(on) {
-      animateEnabled = on
-
-      if (on) {
-        wake()
-        start()
-      } else {
-        stopLoop()
-        birds.length = 0
-        fire.length = 0
-        sparks.length = 0
-        dragon = null
-        paintOnce()
-      }
-    },
-    setCreatures(on) {
-      creatures = on
-
-      if (!on) {
-        birds.length = 0
-      }
-    },
-    setDim(index) {
-      dimIndex = index
-      wake()
-      start()
-    },
-    wakeDragon,
-    sendRavens,
-    destroy() {
-      destroyed = true
-      stopLoop()
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerdown', onDown)
-      document.removeEventListener('input', onInput, true)
-      document.removeEventListener('keydown', onKey, true)
-      window.removeEventListener('resize', onResize)
-      document.removeEventListener('visibilitychange', onVisibility)
-      window.removeEventListener('focus', onFocus)
-      window.removeEventListener('blur', onBlur)
-      motion.removeEventListener?.('change', onMotion)
-      back.remove()
-      front.remove()
-    }
-  }
+  return textures
 }
 
-function mountMountain(state) {
-  const root = document.documentElement
-  let stage = null
-  let pending = 0
+/* ── Theme CSS (backdrop, translucent glass over the painting, accent-retint-safe) ── */
 
-  const sync = () => {
-    pending = 0
-    const active = isMountain(root.dataset.hermesTheme ?? '')
+const url = u => (u ? `url("${u}")` : 'none')
 
-    if (active && !stage) {
-      stage = createStage(state)
-    } else if (!active && stage) {
-      stage.destroy()
-      stage = null
-    } else if (stage) {
-      stage.refresh()
-    }
-  }
+function buildCSS(dim, animate) {
+  const tex = getTextures()
+  const layers = `${T}::before, ${T}::after, ${T} body::before, ${T} body::after`
+  const drift = animate ? 'mtn-drift 240s ease-in-out infinite alternate' : 'none'
 
-  const observer = new MutationObserver(() => {
-    pending ||= requestAnimationFrame(sync)
-  })
-  observer.observe(root, { attributes: true, attributeFilter: ['data-hermes-theme', 'class'] })
-  sync()
-
-  return {
-    setAnimate(on) {
-      state.animate = on
-      stage?.setAnimate(on)
-    },
-    setCreatures(on) {
-      state.creatures = on
-      stage?.setCreatures(on)
-    },
-    setDim(index) {
-      state.dim = index
-      stage?.setDim(index)
-    },
-    wakeDragon() {
-      stage?.wakeDragon(true)
-    },
-    sendRavens() {
-      stage?.sendRavens()
-    },
-    stop() {
-      observer.disconnect()
-      cancelAnimationFrame(pending)
-      stage?.destroy()
-      stage = null
-    }
-  }
+  return `
+@property --mtn-dim {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0.58;
 }
 
-/* ── CSS (translucent glass over the painting, accent-retint-safe) ───────── */
+@keyframes mtn-drift {
+  from { transform: translate3d(-0.9%, -0.6%, 0) scale(1); }
+  to { transform: translate3d(0.9%, 0.6%, 0) scale(1.012); }
+}
 
-const CSS = `
+@keyframes mtn-drift-wide {
+  from { transform: translate3d(-0.45%, -0.6%, 0) scale(1); }
+  to { transform: translate3d(0.45%, 0.6%, 0) scale(1.012); }
+}
+
+@keyframes mtn-breathe {
+  from { opacity: 0.55; }
+  to { opacity: 1; }
+}
+
+@keyframes mtn-twinkle {
+  0% { opacity: 0.62; }
+  18% { opacity: 1; }
+  37% { opacity: 0.7; }
+  58% { opacity: 0.96; }
+  79% { opacity: 0.58; }
+  100% { opacity: 0.62; }
+}
+
+@keyframes mtn-mist {
+  from { translate: 0 0; }
+  to { translate: -50% 0; }
+}
+
 ${T} {
   --mtn-rule: color-mix(in srgb, var(--theme-primary) 24%, transparent);
   --mtn-veil: 72%;
-  --mtn-rail: 46%;
+  --mtn-boxw: calc(max(100vw, 177.7778vh) * ${ZOOM});
+  --mtn-boxh: calc(var(--mtn-boxw) * 0.5625);
+  --mtn-extra: calc(var(--mtn-boxw) - 100vw);
+  --mtn-k: 0;
+  --mtn-left: calc(
+    var(--mtn-extra) / -2 +
+      (
+        clamp(calc(-1 * var(--mtn-extra)), calc(50vw - ${ANCHOR.peak.x} * var(--mtn-boxw)), 0px) -
+          var(--mtn-extra) / -2
+      ) * var(--mtn-k)
+  );
+  --mtn-top: calc((100vh - var(--mtn-boxh)) / 2);
 
   background-color: var(--ui-bg-chrome) !important;
   --ui-chat-surface-background: transparent;
-  --ui-sidebar-surface-background: transparent;
+  --ui-sidebar-surface-background: color-mix(in srgb, var(--ui-bg-chrome) var(--mtn-veil), transparent);
   --ui-editor-surface-background: transparent;
   --ui-terminal-surface-background: var(--ui-bg-chrome);
+}
+
+${STEER.map(
+  ([from, k], i) => `@media (max-aspect-ratio: ${Math.round(from * 1000)}/1000) {
+  ${T} { --mtn-k: ${STEER[i + 1]?.[1] ?? 1}; }
+}`
+).join('\n')}
+
+${T}:not(.dark) {
+  --mtn-rule: color-mix(in srgb, var(--theme-primary) 20%, transparent);
+  --mtn-veil: 84%;
 }
 
 ${T} body {
   background: transparent !important;
 }
 
+/* The backdrop: four fixed layers behind the app, all sized to the painting and drifting together. */
+${layers} {
+  content: '';
+  position: fixed;
+  left: var(--mtn-left);
+  top: var(--mtn-top);
+  width: var(--mtn-boxw);
+  height: var(--mtn-boxh);
+  pointer-events: none;
+  will-change: transform;
+  transform-origin: 50% 50%;
+  animation: ${drift};
+}
+
+/* 1. The painting under its scrim. The scrim lifts on the landing screen and eases between levels. */
+${T}::before {
+  z-index: -4;
+  --mtn-dim: ${dim};
+  transition: --mtn-dim 0.9s ease;
+  background-color: #0f1224;
+  background-image:
+    radial-gradient(
+      circle at 50% 45%,
+      rgba(6, 8, 20, 0) calc(min(100vw, 100vh) * 0.35),
+      rgba(6, 8, 20, 0.5) calc(max(100vw, 100vh) * 0.75)
+    ),
+    linear-gradient(
+      to bottom,
+      rgba(8, 10, 24, calc(var(--mtn-dim) * 0.85)) 0%,
+      rgba(8, 10, 24, var(--mtn-dim)) 50%,
+      rgba(8, 10, 24, min(0.92, calc(var(--mtn-dim) * 1.15))) 100%
+    ),
+    ${url(BG_DATA_URI)};
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+}
+
+${T}:not(.dark)::before {
+  background-color: #f3eadb;
+  background-image:
+    linear-gradient(
+      rgba(243, 234, 219, calc(0.52 + var(--mtn-dim) * 0.42)),
+      rgba(243, 234, 219, calc(0.52 + var(--mtn-dim) * 0.42))
+    ),
+    ${url(BG_DATA_URI)};
+}
+
+/* 2. Sunset glow, alpenglow on the peak, warm haze over the town (dusk only). */
+${T}::after {
+  z-index: -3;
+  background: ${url(tex.glow)} 0 0 / 100% 100% no-repeat;
+  mix-blend-mode: plus-lighter;
+  animation: ${drift}${animate ? ', mtn-breathe 19s ease-in-out infinite alternate' : ''};
+}
+
+/* 3. Stars and the lights of the lakeside town (dusk only). */
+${T} body::before {
+  z-index: -2;
+  background: ${url(tex.stars)} 0 0 / 100% 100% no-repeat;
+  mix-blend-mode: plus-lighter;
+  animation: ${drift}${animate ? ', mtn-twinkle 13s ease-in-out infinite' : ''};
+}
+
+/* 4. Valley mist: a texture two tiles wide that slides one tile per loop. */
+${T} body::after {
+  z-index: -1;
+  width: calc(var(--mtn-boxw) * 2);
+  background: ${url(tex.mist)} 0 0 / 50% 100% repeat-x;
+  animation: ${animate ? 'mtn-drift-wide 240s ease-in-out infinite alternate, mtn-mist 240s linear infinite' : 'none'};
+}
+
+${T}:not(.dark)::after,
+${T}:not(.dark) body::before {
+  display: none;
+}
+
+${T}:not(.dark) body::after {
+  opacity: 0.7;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ${layers} {
+    animation: none !important;
+  }
+}
+
+/* Shell: the app's own opaque painters are cleared so the backdrop shows (the same rules the app's
+   Glass mode and the catalog wallpaper themes use). Everything else rides on theme tokens. */
 ${T} [data-contrib-shell],
 ${T} [data-slot='sidebar-wrapper'] {
   background-color: transparent !important;
@@ -1191,39 +515,12 @@ ${T}[data-shell='portal'] {
     --portal-surface-canvas: var(--ui-bg-chrome) !important;
   }
 }
-
-${T}:not(.dark) {
-  --mtn-rule: color-mix(in srgb, var(--theme-primary) 20%, transparent);
-  --mtn-veil: 84%;
-  --mtn-rail: 64%;
-}
-
-${T} [data-slot="global-nav"] {
-  background-color: color-mix(in srgb, var(--ui-bg-chrome) var(--mtn-rail), transparent);
-}
-
-${T} [data-slot="sidebar"] {
-  background-color: color-mix(in srgb, var(--ui-bg-chrome) var(--mtn-veil), transparent) !important;
-  -webkit-backdrop-filter: blur(14px) saturate(1.15);
-  backdrop-filter: blur(14px) saturate(1.15);
-}
-
-/* Composer: translucent stone ledge with a faint forge glow */
-${T} ${COMPOSER} {
-  --composer-fill: color-mix(in srgb, var(--ui-bg-editor) 78%, transparent) !important;
-  -webkit-backdrop-filter: blur(16px) saturate(1.2);
-  backdrop-filter: blur(16px) saturate(1.2);
-  border-color: color-mix(in srgb, var(--theme-primary) 38%, var(--mtn-rule)) !important;
-}
-
-${T}.dark ${COMPOSER} {
-  box-shadow: 0 0 26px -10px color-mix(in srgb, var(--theme-primary) 42%, transparent);
-}
 `
+}
 
 /* ── Theme palettes (Dusk over the Mountain dark, Old Map light) ──────────── */
 
-const THEME = {
+const buildTheme = (dim, animate) => ({
   name: NAME,
   label: 'The Lonely Mountain',
   description:
@@ -1328,7 +625,940 @@ const THEME = {
     brightCyan: '#A8DEE0',
     brightWhite: '#FFFFFF'
   },
-  customCSS: CSS
+  customCSS: buildCSS(dim, animate)
+})
+
+/* ── Shared scene state (palette commands, the theme, every open chat) ────── */
+
+const scene = {
+  animate: true,
+  creatures: true,
+  dim: 1,
+  landing: false,
+  landingBy: new Map(),
+  worlds: new Set(),
+  listeners: new Set(),
+  onTheme: null
+}
+
+const dimTarget = () => (scene.landing ? MTN.landingDim : MTN.dimLevels[scene.dim] ?? 0.58)
+const emit = () => scene.listeners.forEach(fn => fn())
+
+const setLanding = (id, on) => {
+  if (on) {
+    scene.landingBy.set(id, true)
+  } else {
+    scene.landingBy.delete(id)
+  }
+
+  const next = scene.landingBy.size > 0
+
+  if (next !== scene.landing) {
+    scene.landing = next
+    scene.onTheme?.()
+  }
+}
+
+const primaryWorld = () => scene.worlds.values().next().value
+
+// The creatures live in a chat's overlay; say so when no chat is on screen.
+const withWorld = fn => {
+  const w = primaryWorld()
+
+  if (w) {
+    fn(w)
+  } else {
+    sdk.host?.notify?.({ kind: 'info', message: 'Open a chat to see the Lonely Mountain creatures.' })
+  }
+}
+
+/* ── Sprites ─────────────────────────────────────────────────────────────── */
+
+const assets = { dragon: null, fire: null }
+
+function loadAssets() {
+  if (assets.dragon) {
+    return
+  }
+
+  const d = new Image()
+  d.decoding = 'async'
+  d.src = DRAGON_DATA_URI
+  assets.dragon = d
+
+  const f = new Image()
+  f.decoding = 'async'
+  f.onload = () => {
+    assets.fire = flameToAlpha(f)
+  }
+  f.src = DRAGON_FIRE_URI
+}
+
+// The flame plate is flame on pure black, made for a screen blend. On this transparent canvas a
+// screen blend would leave the black as an opaque box, so the plate's brightness becomes its alpha
+// (colour un-premultiplied) and it is added with the 'lighter' operator instead.
+function flameToAlpha(img) {
+  try {
+    const c = makeCanvas(img.naturalWidth, img.naturalHeight)
+    const x = c.getContext('2d', { willReadFrequently: true })
+
+    if (!x) {
+      return null
+    }
+
+    x.drawImage(img, 0, 0)
+    const data = x.getImageData(0, 0, c.width, c.height)
+    const px = data.data
+
+    for (let i = 0; i < px.length; i += 4) {
+      const a = Math.max(px[i], px[i + 1], px[i + 2])
+
+      if (a === 0) {
+        px[i + 3] = 0
+
+        continue
+      }
+
+      px[i] = Math.min(255, (px[i] * 255) / a)
+      px[i + 1] = Math.min(255, (px[i + 1] * 255) / a)
+      px[i + 2] = Math.min(255, (px[i + 2] * 255) / a)
+      px[i + 3] = (a * px[i + 3]) / 255
+    }
+
+    x.putImageData(data, 0, 0)
+
+    return c
+  } catch {
+    return null
+  }
+}
+
+// A raven: swept wings with a flap value in [-1, 1].
+function drawRaven(c, x, y, size, flap, dir, color) {
+  const tipY = -size * 0.7 * flap
+  const lift = size * 0.32
+
+  c.save()
+  c.translate(x, y)
+  c.scale(dir, 1)
+  c.fillStyle = color
+  c.beginPath()
+  c.moveTo(-size, tipY + size * 0.18)
+  c.quadraticCurveTo(-size * 0.5, tipY * 0.25 - lift, 0, -size * 0.05)
+  c.quadraticCurveTo(size * 0.5, tipY * 0.25 - lift, size, tipY + size * 0.18)
+  c.quadraticCurveTo(size * 0.5, tipY * 0.1 + size * 0.14, size * 0.14, size * 0.16)
+  c.lineTo(size * 0.34, size * 0.12)
+  c.lineTo(size * 0.12, size * 0.26)
+  c.quadraticCurveTo(-size * 0.5, tipY * 0.1 + size * 0.14, -size, tipY + size * 0.18)
+  c.closePath()
+  c.fill()
+  c.restore()
+}
+
+// Animated dragon (painted 4-frame wingbeat strip) + additive VFX flame plate.
+function drawDragon(c, d, S, t, dark, spriteImg, fireImg) {
+  const fade = d.fade ?? 1
+  const drawW = S * 4.5
+  const drawH = drawW * (DRAGON_FH / DRAGON_FW)
+  const beat = ((t * 5.2 + d.phase) % 4 + 4) % 4
+  const f0 = Math.floor(beat) % 4
+  const bob = Math.sin((beat / 4) * Math.PI * 2) * S * 0.07
+  const pitch = clamp(d.pitch ?? 0, -0.2, 0.2)
+  const firePower = d.firePower ?? 0
+
+  const [m0x, m0y] = DRAGON_MOUTHS[f0]
+  const mxLocal = (m0x - 0.5) * drawW
+  const myLocal = (m0y - 0.5) * drawH
+
+  c.save()
+  c.translate(d.x, d.y + bob)
+  c.scale(d.dir, 1)
+  c.rotate(pitch)
+
+  // Warm atmospheric twilight glow on the clouds around the dragon when it breathes fire
+  if (firePower > 0.01) {
+    c.globalCompositeOperation = 'screen'
+    c.globalAlpha = fade * firePower * (dark ? 0.34 : 0.16)
+    glow(c, mxLocal + drawW * 0.28, myLocal + drawH * 0.06, drawW * 0.72, '255,105,28', 1)
+    c.globalCompositeOperation = 'source-over'
+  }
+
+  // Crisp single-frame photorealistic wyvern sprite
+  if (spriteImg && spriteImg.complete && spriteImg.naturalWidth > 0) {
+    c.imageSmoothingEnabled = true
+    c.imageSmoothingQuality = 'high'
+    c.globalAlpha = fade
+    c.drawImage(spriteImg, f0 * DRAGON_FW, 0, DRAGON_FW, DRAGON_FH, -drawW / 2, -drawH / 2, drawW, drawH)
+  }
+
+  // Molten furnace glow inside jaws + warm bounce light on throat/neck scales
+  c.globalCompositeOperation = dark ? 'screen' : 'source-over'
+  const throatR = drawW * (0.032 + 0.042 * firePower)
+  const throatA = fade * (0.34 + 0.62 * firePower)
+  glow(c, mxLocal - drawW * 0.03, myLocal + drawH * 0.02, throatR * 2.4, '255,96,22', throatA * 0.55)
+  glow(c, mxLocal, myLocal, throatR, '255,232,148', throatA * 0.92)
+
+  // Photorealistic VFX roaring flame jet (additive plate, zero seams!)
+  if (firePower > 0.02 && fireImg) {
+    const pulse = 0.92 + 0.14 * Math.sin(t * 21 + d.phase) + 0.08 * Math.cos(t * 33)
+    const jetLen = drawW * (0.45 + 0.68 * firePower) * pulse
+    const jetH = jetLen * 0.46 * (0.94 + 0.12 * Math.sin(t * 17))
+    const flipY = Math.sin(t * 14 + d.phase) > 0 ? 1 : -1
+
+    c.save()
+    c.translate(mxLocal - drawW * 0.008, myLocal)
+    c.rotate(0.08 + 0.03 * Math.sin(t * 11))
+    c.globalCompositeOperation = 'lighter'
+    c.globalAlpha = fade * Math.min(1, firePower * 1.15)
+    c.drawImage(fireImg, 0, -jetH / 2, jetLen, jetH)
+    // Secondary roaring inner turbulence pass (flipped vertically & slightly shorter)
+    c.scale(1, flipY)
+    c.globalAlpha = fade * firePower * 0.58
+    c.drawImage(fireImg, -jetLen * 0.02, -jetH * 0.42, jetLen * 0.84, jetH * 0.84)
+    c.restore()
+  }
+
+  c.globalCompositeOperation = 'source-over'
+  c.restore()
+
+  const cp = Math.cos(pitch)
+  const sp = Math.sin(pitch)
+  const rx = mxLocal * cp - myLocal * sp
+  const ry = mxLocal * sp + myLocal * cp
+
+  return { x: d.x + d.dir * rx, y: d.y + bob + ry }
+}
+
+/* ── World: the things that move, drawn on a canvas inside the chat overlay ── */
+
+function createWorld(canvas, api) {
+  const g = canvas.getContext('2d')
+
+  if (!g) {
+    return null
+  }
+
+  const motion = window.matchMedia('(prefers-reduced-motion: reduce)')
+  let W = 1
+  let H = 1
+  let dpr = 1
+  let running = false
+  let destroyed = false
+  let raf = 0
+  let lastFrame = 0
+  let clock = rand(0, 60)
+  let seen = performance.now()
+  let focused = document.hasFocus()
+  let nextRaven = rand(3, 6)
+  let nextDragon = MTN.dragonFirst
+  let dragon = null
+
+  const pointer = { x: -999, y: -999 }
+  const birds = []
+  const fire = []
+  const sparks = []
+  const ripples = []
+
+  loadAssets()
+
+  const seedMote = (fresh = false) => ({
+    x: rand(0, W),
+    y: fresh ? rand(H * 0.55, H) : H + rand(4, 40),
+    vx: rand(-6, 6),
+    vy: -rand(3, 11),
+    ph: rand(0, 6.28),
+    sp: rand(0.7, 2.2),
+    sz: rand(0.9, 2.1),
+    ember: Math.random() < 0.3
+  })
+
+  const motes = []
+
+  const sizeCanvas = () => {
+    W = Math.max(1, Math.round(canvas.clientWidth))
+    H = Math.max(1, Math.round(canvas.clientHeight))
+    dpr = Math.min(1.5, window.devicePixelRatio || 1)
+    canvas.width = Math.round(W * dpr)
+    canvas.height = Math.round(H * dpr)
+  }
+
+  sizeCanvas()
+
+  for (let i = 0; i < MTN.moteCount; i++) {
+    motes.push(seedMote(true))
+  }
+
+  /* ── Spawners ──────────────────────────────────────────────────────────── */
+
+  const spawnFlock = () => {
+    const dir = Math.random() < 0.5 ? 1 : -1
+    const n = 3 + Math.floor(Math.random() * 5)
+    const y0 = H * rand(0.09, 0.34)
+    const speed = rand(34, 58) * clamp(W / 1500, 0.7, 1.5)
+    const size = rand(5.5, 8.5) * clamp(W / 1500, 0.75, 1.5)
+    const startX = dir === 1 ? -50 : W + 50
+
+    for (let i = 0; i < n; i++) {
+      const wing = Math.ceil(i / 2) * (i % 2 ? 1 : -1)
+      birds.push({
+        x: startX - dir * Math.abs(wing) * rand(20, 30) - dir * rand(0, 10),
+        y: y0 + wing * rand(9, 14),
+        vx: dir * speed * rand(0.94, 1.06),
+        size: size * rand(0.8, 1.2),
+        ph: rand(0, 6.28),
+        fs: rand(5.5, 8.5),
+        bob: rand(0, 6.28),
+        dir
+      })
+    }
+  }
+
+  const wakeDragon = (fromPeak = false, called = false) => {
+    if (dragon) {
+      return
+    }
+
+    const peak = api.peak()
+    const px = peak ? peak.x : W / 2
+    const py = peak ? clamp(peak.y, H * 0.08, H * 0.5) : H * 0.2
+    // From the peak he flies toward the wider side of the sky, so the whole crossing stays on screen.
+    const dir = fromPeak ? (px < W / 2 ? 1 : -1) : Math.random() < 0.5 ? 1 : -1
+
+    dragon = {
+      t: 0,
+      life: fromPeak ? 13 : 11,
+      dir,
+      phase: rand(0, 6.28),
+      x0: fromPeak ? px : dir === 1 ? -W * 0.25 : W * 1.25,
+      y0: fromPeak ? py - H * 0.03 : H * rand(0.14, 0.22),
+      x1: dir === 1 ? W * 1.25 : -W * 0.25,
+      y1: H * rand(0.13, 0.18),
+      sc0: fromPeak ? 0.28 : 0.68,
+      sc1: fromPeak ? 1.05 : 0.96,
+      x: 0,
+      y: 0,
+      called: called || fromPeak,
+      mouth: null
+    }
+
+    wake()
+    start()
+  }
+
+  const sendRavens = () => {
+    spawnFlock()
+    wake()
+    start()
+  }
+
+  const spawnSparks = (n, burst = false) => {
+    const c = api.state().composer
+
+    if (!c || c.width < 40) {
+      return
+    }
+
+    for (let i = 0; i < n && sparks.length < 160; i++) {
+      sparks.push({
+        x: rand(c.left + c.width * 0.06, c.left + c.width * 0.94),
+        y: c.top + 2,
+        vx: rand(burst ? -46 : -14, burst ? 46 : 14),
+        vy: -rand(burst ? 50 : 28, burst ? 130 : 78),
+        life: 0,
+        max: rand(0.9, 1.9),
+        sz: rand(1.3, 2.9)
+      })
+    }
+
+    wake()
+    start()
+  }
+
+  /* ── Update + draw ─────────────────────────────────────────────────────── */
+
+  const update = dt => {
+    const st = api.state()
+    clock += dt
+
+    if (st.creatures) {
+      if ((nextRaven -= dt) <= 0) {
+        spawnFlock()
+        nextRaven = rand(...MTN.ravenEvery)
+      }
+
+      if ((nextDragon -= dt) <= 0 && !dragon) {
+        wakeDragon(false)
+        nextDragon = MTN.dragonEvery[0] ? rand(...MTN.dragonEvery) : Infinity
+      }
+    }
+
+    for (let i = birds.length - 1; i >= 0; i--) {
+      const b = birds[i]
+      b.x += b.vx * dt
+      b.y += Math.sin(clock * 0.8 + b.bob) * 6 * dt
+
+      if ((b.dir === 1 && b.x > W + 90) || (b.dir === -1 && b.x < -90)) {
+        birds.splice(i, 1)
+      }
+    }
+
+    for (const m of motes) {
+      m.x += (m.vx + Math.sin(clock * 0.6 + m.ph) * 7) * dt
+      m.y += m.vy * dt
+
+      const ddx = m.x - pointer.x
+      const ddy = m.y - pointer.y
+      const d2 = ddx * ddx + ddy * ddy
+
+      if (d2 < 130 * 130 && d2 > 1) {
+        const d = Math.sqrt(d2)
+        const push = ((130 - d) / 130) * 70 * dt
+        m.x += (ddx / d) * push
+        m.y += (ddy / d) * push
+      }
+
+      if (m.y < H * 0.5 || m.x < -20 || m.x > W + 20) {
+        Object.assign(m, seedMote(false))
+      }
+    }
+
+    if (dragon) {
+      const prevX = dragon.x
+      const prevY = dragon.y
+      dragon.t += dt
+      const u = clamp(dragon.t / dragon.life, 0, 1)
+      const e = smooth(u)
+      dragon.x = lerp(dragon.x0, dragon.x1, u ** 1.08)
+      dragon.y = lerp(dragon.y0, dragon.y1, e) + Math.sin(u * Math.PI * 3) * H * 0.024
+      dragon.sc = lerp(dragon.sc0, dragon.sc1, Math.min(1, u * 1.55))
+
+      if (dragon.t > dt * 1.5) {
+        const vx = Math.abs(dragon.x - prevX)
+        const vy = dragon.y - prevY
+        const targetPitch = clamp(Math.atan2(vy, vx + 4) * 0.55, -0.18, 0.18)
+        dragon.pitch = lerp(dragon.pitch ?? 0, targetPitch, 0.18)
+      }
+
+      // Throat pre-heat -> full fire stream -> cool down
+      const fireEnv =
+        u > 0.25 && u < 0.72 ? smooth(clamp((u - 0.25) / 0.08, 0, 1)) * smooth(clamp((0.72 - u) / 0.08, 0, 1)) : 0
+      dragon.firePower = fireEnv
+
+      if (dragon.mouth && u > 0.28 && u < 0.68) {
+        const sc = Math.max(0.6, dragon.sc)
+
+        // Sharp glowing embers & cinders spinning out of the photorealistic VFX flame cone
+        for (let k = 0; k < 4 && fire.length < 180; k++) {
+          fire.push({
+            x: dragon.mouth.x + dragon.dir * rand(18, 120) * sc,
+            y: dragon.mouth.y + rand(-12, 18) * sc,
+            vx: dragon.dir * rand(180, 420) * sc,
+            vy: rand(-55, 65) * sc,
+            life: 0,
+            max: rand(0.5, 1.3),
+            r: rand(1.1, 2.7) * sc,
+            spark: true,
+            called: dragon.called
+          })
+        }
+      }
+
+      if (u >= 1) {
+        dragon = null
+      }
+    }
+
+    for (let i = fire.length - 1; i >= 0; i--) {
+      const f = fire[i]
+      f.life += dt
+      f.x += f.vx * dt
+      f.y += f.vy * dt
+      f.vx *= f.spark ? 0.972 : 0.975
+      f.vy += (f.spark ? 26 : -14) * dt
+
+      if (f.life >= f.max) {
+        fire.splice(i, 1)
+      }
+    }
+
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const s = sparks[i]
+      s.life += dt
+      s.x += s.vx * dt + Math.sin(clock * 4 + i) * 6 * dt
+      s.y += s.vy * dt
+      s.vy *= 0.992
+
+      if (s.life >= s.max) {
+        sparks.splice(i, 1)
+      }
+    }
+
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      ripples[i].life += dt
+
+      if (ripples[i].life > 1.6) {
+        ripples.splice(i, 1)
+      }
+    }
+  }
+
+  const draw = () => {
+    const st = api.state()
+    const dark = st.dark
+    const landing = st.landing
+
+    if (!st.animate || motion.matches) {
+      g.setTransform(1, 0, 0, 1, 0, 0)
+      g.clearRect(0, 0, canvas.width, canvas.height)
+
+      return
+    }
+
+    g.setTransform(dpr, 0, 0, dpr, 0, 0)
+    g.clearRect(0, 0, W, H)
+
+    const kMotes = landing ? 1 : MTN.chatAlpha.motes
+    const kRavens = landing ? 1 : MTN.chatAlpha.ravens
+
+    g.globalCompositeOperation = 'source-over'
+    g.globalAlpha = kRavens
+    const ravenColor = dark ? 'rgba(12,8,20,0.9)' : 'rgba(42,26,38,0.82)'
+
+    for (const b of birds) {
+      const flap = Math.sin(clock * b.fs + b.ph) * (0.62 + 0.38 * Math.sin(clock * 0.42 + b.ph))
+      drawRaven(g, b.x, b.y, b.size, flap, b.dir, ravenColor)
+    }
+
+    g.globalAlpha = 1
+
+    for (const r of ripples) {
+      const u = r.life / 1.6
+      g.strokeStyle = dark ? `rgba(255,200,120,${0.5 * (1 - u)})` : `rgba(160,90,30,${0.5 * (1 - u)})`
+      g.lineWidth = 2 * (1 - u) + 0.5
+      g.beginPath()
+      g.arc(r.x, r.y, 10 + u * 90, 0, 6.2832)
+      g.stroke()
+    }
+
+    if (dragon) {
+      const S = Math.min(W, H) * 0.165 * (dragon.sc ?? 1)
+      const edge = clamp(Math.min(dragon.t, dragon.life - dragon.t) / 1.2, 0, 1)
+      const kDragon = landing ? 1 : dragon.called ? MTN.chatAlpha.dragonCalled : MTN.chatAlpha.dragon
+      dragon.fade = edge * kDragon
+      dragon.mouth = drawDragon(g, dragon, S, clock, dark, assets.dragon, assets.fire)
+      g.globalAlpha = 1
+    }
+
+    if (fire.length) {
+      g.globalCompositeOperation = dark ? 'lighter' : 'source-over'
+
+      for (const f of fire) {
+        const u = f.life / f.max
+        const k = landing ? 1 : f.called ? MTN.chatAlpha.dragonCalled : MTN.chatAlpha.dragon
+        const a = (1 - u) * (dark ? 0.92 : 0.65) * k
+        const rgb = u < 0.4 ? '255,222,126' : '255,112,38'
+        glow(g, f.x, f.y, f.r * 3.4, rgb, a * 0.45)
+        g.fillStyle = `rgba(${rgb},${a})`
+        g.beginPath()
+        g.arc(f.x, f.y, f.r * (1 - u * 0.5), 0, 6.2832)
+        g.fill()
+      }
+
+      g.globalCompositeOperation = 'source-over'
+    }
+
+    g.globalCompositeOperation = dark ? 'lighter' : 'source-over'
+
+    for (const mo of motes) {
+      const a = (0.22 + 0.65 * (0.5 + 0.5 * Math.sin(clock * mo.sp + mo.ph))) * (dark ? 1 : 0.6) * kMotes
+      const rgb = mo.ember ? '255,140,60' : dark ? '230,255,150' : '190,120,30'
+      glow(g, mo.x, mo.y, mo.sz * 5, rgb, a * 0.55)
+      g.fillStyle = `rgba(${rgb},${Math.min(1, a + 0.15 * kMotes)})`
+      g.beginPath()
+      g.arc(mo.x, mo.y, mo.sz * 0.7, 0, 6.2832)
+      g.fill()
+    }
+
+    if (sparks.length) {
+      for (const s of sparks) {
+        const u = s.life / s.max
+        const a = (1 - u) * (dark ? 0.9 : 0.7)
+        const rgb = u < 0.45 ? '255,214,140' : '255,120,50'
+        glow(g, s.x, s.y, s.sz * 5, dark ? rgb : '200,110,40', a * 0.45)
+        g.fillStyle = `rgba(${dark ? rgb : '190,100,30'},${a})`
+        g.beginPath()
+        g.arc(s.x, s.y, s.sz * (1 - u * 0.5), 0, 6.2832)
+        g.fill()
+      }
+    }
+
+    g.globalCompositeOperation = 'source-over'
+    g.globalAlpha = 1
+  }
+
+  /* ── Loop control ──────────────────────────────────────────────────────── */
+
+  const blocked = () => destroyed || !api.state().animate || motion.matches || document.hidden
+  const busy = () => Boolean(dragon) || sparks.length > 0 || fire.length > 0 || ripples.length > 0
+
+  const frame = now => {
+    raf = 0
+
+    if (destroyed || !running) {
+      return
+    }
+
+    if (blocked()) {
+      running = false
+
+      return
+    }
+
+    if (now - lastFrame < 1000 / MTN.fps - 2) {
+      raf = requestAnimationFrame(frame)
+
+      return
+    }
+
+    const dt = Math.min(0.1, (now - lastFrame) / 1000 || 0.033)
+    lastFrame = now
+
+    update(dt)
+    draw()
+
+    const lull = focused ? MTN.lull : MTN.lullAway
+
+    if (lull > 0 && (now - seen) / 1000 > lull && !busy()) {
+      running = false
+
+      return
+    }
+
+    raf = requestAnimationFrame(frame)
+  }
+
+  function start() {
+    if (running || blocked()) {
+      return
+    }
+
+    running = true
+    lastFrame = performance.now()
+    raf = requestAnimationFrame(frame)
+  }
+
+  function stopLoop() {
+    running = false
+    cancelAnimationFrame(raf)
+    raf = 0
+  }
+
+  function wake() {
+    seen = performance.now()
+  }
+
+  const clear = () => {
+    g.setTransform(1, 0, 0, 1, 0, 0)
+    g.clearRect(0, 0, canvas.width, canvas.height)
+  }
+
+  /* ── Events (window-level facts only; nothing is read from the page) ───── */
+
+  const onVisibility = () => {
+    if (document.hidden) {
+      stopLoop()
+    } else {
+      wake()
+      start()
+    }
+  }
+
+  const onFocus = () => {
+    focused = true
+    wake()
+    start()
+  }
+
+  const onBlur = () => {
+    focused = false
+  }
+
+  const onMotion = () => {
+    if (motion.matches) {
+      stopLoop()
+      clear()
+    } else {
+      start()
+    }
+  }
+
+  const resizeObserver = new ResizeObserver(() => {
+    sizeCanvas()
+
+    if (!running) {
+      draw()
+    }
+  })
+
+  resizeObserver.observe(canvas)
+  document.addEventListener('visibilitychange', onVisibility)
+  window.addEventListener('focus', onFocus)
+  window.addEventListener('blur', onBlur)
+  motion.addEventListener?.('change', onMotion)
+
+  const world = {
+    activity(a) {
+      if (a.type === 'pointer') {
+        pointer.x = a.x
+        pointer.y = a.y
+        wake()
+        start()
+      } else if (a.type === 'leave') {
+        pointer.x = -999
+        pointer.y = -999
+      } else if (a.type === 'input') {
+        spawnSparks(1 + (Math.random() < 0.4 ? 1 : 0))
+      }
+    },
+    burst() {
+      spawnSparks(26, true)
+    },
+    ripple(x, y) {
+      ripples.push({ x, y, life: 0 })
+      wake()
+      start()
+    },
+    refresh() {
+      wake()
+      start()
+
+      if (blocked()) {
+        clear()
+      }
+    },
+    setAnimate(on) {
+      if (on) {
+        wake()
+        start()
+      } else {
+        stopLoop()
+        birds.length = 0
+        fire.length = 0
+        sparks.length = 0
+        dragon = null
+        clear()
+      }
+    },
+    setCreatures(on) {
+      if (!on) {
+        birds.length = 0
+      }
+    },
+    wakeDragon,
+    sendRavens,
+    destroy() {
+      destroyed = true
+      stopLoop()
+      resizeObserver.disconnect()
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('blur', onBlur)
+      motion.removeEventListener?.('change', onMotion)
+    }
+  }
+
+  start()
+
+  return world
+}
+
+/* ── Overlay: one per visible chat, clipped and click-through by construction ── */
+
+function MountainOverlay() {
+  const chat = useChatOverlay(0)
+  const themeState = useTheme?.()
+  const [, bump] = useState(0)
+  const [origin, setOrigin] = useState({ left: 0, top: 0 })
+  const canvasRef = useRef(null)
+  const worldRef = useRef(null)
+  const idRef = useRef(null)
+  const wasBusy = useRef(false)
+  const live = useRef(null)
+
+  idRef.current ??= Symbol('lonely-mountain-chat')
+
+  const active = isMountain(themeState?.themeName)
+  const dark = themeState?.resolvedMode !== 'light'
+
+  live.current = {
+    dark,
+    landing: chat.landing,
+    composer: chat.composer,
+    creatures: scene.creatures,
+    animate: scene.animate,
+    origin
+  }
+
+  // Palette toggles change shared state; re-render so the layer follows.
+  useEffect(() => {
+    const fn = () => bump(n => n + 1)
+    scene.listeners.add(fn)
+
+    return () => {
+      scene.listeners.delete(fn)
+    }
+  }, [])
+
+  // The scrim lifts while any visible chat is on its landing screen.
+  useEffect(() => {
+    if (!active) {
+      return undefined
+    }
+
+    const id = idRef.current
+    setLanding(id, chat.landing)
+
+    return () => setLanding(id, false)
+  }, [active, chat.landing])
+
+  // Where this layer sits in the window, to place the peak.
+  useEffect(() => {
+    const el = canvasRef.current
+
+    if (!active || !el) {
+      return undefined
+    }
+
+    const measure = () => {
+      const r = el.getBoundingClientRect()
+      setOrigin(prev => (prev.left === r.left && prev.top === r.top ? prev : { left: r.left, top: r.top }))
+    }
+
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    window.addEventListener('resize', measure)
+
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [active, chat.width, chat.height])
+
+  useEffect(() => {
+    const el = canvasRef.current
+
+    if (!active || !el) {
+      return undefined
+    }
+
+    const world = createWorld(el, {
+      state: () => live.current,
+      peak: () => {
+        const p = peakInWindow(window.innerWidth, window.innerHeight)
+        const o = live.current.origin
+
+        return { x: p.x - o.left, y: p.y - o.top }
+      }
+    })
+
+    if (!world) {
+      return undefined
+    }
+
+    worldRef.current = world
+    scene.worlds.add(world)
+
+    return () => {
+      scene.worlds.delete(world)
+      worldRef.current = null
+      world.destroy()
+    }
+  }, [active])
+
+  useEffect(() => chat.onActivity(a => worldRef.current?.activity(a)), [chat.onActivity])
+
+  // A message going out bursts the embers; a streaming reply keeps the scene awake.
+  useEffect(() => {
+    if (chat.busy && !wasBusy.current) {
+      worldRef.current?.burst()
+    }
+
+    wasBusy.current = chat.busy
+    worldRef.current?.refresh()
+  }, [chat.busy])
+
+  useEffect(() => {
+    worldRef.current?.setAnimate(scene.animate)
+  }, [scene.animate])
+
+  useEffect(() => {
+    worldRef.current?.setCreatures(scene.creatures)
+  }, [scene.creatures])
+
+  if (!active) {
+    return null
+  }
+
+  const peak = peakInWindow(window.innerWidth, window.innerHeight)
+  const px = peak.x - origin.left
+  const py = peak.y - origin.top
+  const r = clamp(chat.width * 0.06, 36, 96)
+  const onPeak = chat.landing && scene.creatures && scene.animate && px > -r && px < chat.width + r && py > -r && py < chat.height
+
+  const kids = [
+    jsx('canvas', {
+      ref: canvasRef,
+      'aria-hidden': true,
+      style: { position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }
+    })
+  ]
+
+  // A faint forge glow along the composer's top edge (dusk only).
+  if (dark && chat.composer.width > 40) {
+    kids.push(
+      jsx('div', {
+        'aria-hidden': true,
+        style: {
+          position: 'absolute',
+          left: chat.composer.left,
+          top: chat.composer.top - 30,
+          width: chat.composer.width,
+          height: 30,
+          pointerEvents: 'none',
+          background:
+            'radial-gradient(ellipse 62% 100% at 50% 100%, color-mix(in srgb, var(--theme-primary) 17%, transparent), transparent 72%)'
+        }
+      })
+    )
+  }
+
+  // On the landing screen the painted peak is a button: click it to wake the dragon.
+  if (onPeak) {
+    kids.push(
+      jsx('button', {
+        type: 'button',
+        'aria-label': 'Wake the dragon',
+        title: 'Wake the dragon',
+        onClick: () => worldRef.current?.wakeDragon(true, true),
+        style: {
+          position: 'absolute',
+          left: px - r,
+          top: py - r,
+          width: r * 2,
+          height: r * 2,
+          borderRadius: '50%',
+          border: 0,
+          padding: 0,
+          background: 'transparent',
+          cursor: 'pointer',
+          pointerEvents: 'auto'
+        }
+      })
+    )
+  }
+
+  return jsxs('div', { style: { position: 'absolute', inset: 0, pointerEvents: 'none' }, children: kids })
 }
 
 /* ── Plugin export ───────────────────────────────────────────────────────── */
@@ -1341,15 +1571,36 @@ export default {
   register(ctx) {
     const storedDim = Number(ctx.storage.get('dim', 1))
 
-    const state = {
-      animate: ctx.storage.get('animate', true) !== false,
-      creatures: ctx.storage.get('creatures', true) !== false,
-      dim: Number.isInteger(storedDim) && storedDim >= 0 && storedDim < MTN.dimLevels.length ? storedDim : 1
+    scene.animate = ctx.storage.get('animate', true) !== false
+    scene.creatures = ctx.storage.get('creatures', true) !== false
+    scene.dim = Number.isInteger(storedDim) && storedDim >= 0 && storedDim < MTN.dimLevels.length ? storedDim : 1
+    scene.landing = false
+    scene.landingBy.clear()
+
+    let disposeTheme = null
+    let applied = ''
+    let timer = 0
+
+    // Re-registering the theme is how the backdrop follows the dimming level, the landing screen
+    // and the animation switch (the registry repaints the theme's CSS in place).
+    const applyTheme = () => {
+      const key = `${dimTarget()}|${scene.animate}`
+
+      if (key === applied) {
+        return
+      }
+
+      applied = key
+      disposeTheme?.()
+      disposeTheme = ctx.register({ id: NAME, area: THEMES_AREA, data: buildTheme(dimTarget(), scene.animate) })
     }
 
-    const world = mountMountain(state)
+    scene.onTheme = () => {
+      clearTimeout(timer)
+      timer = setTimeout(applyTheme, 120)
+    }
 
-    ctx.register({ id: NAME, area: THEMES_AREA, data: THEME })
+    applyTheme()
 
     ctx.register({
       id: 'animate',
@@ -1358,12 +1609,14 @@ export default {
         id: `${NAME}.animate`,
         label: 'Lonely Mountain: Toggle animation',
         keywords: ['lonely', 'mountain', 'theme', 'animation', 'motion'],
-        detail: () => (state.animate ? 'On' : 'Off'),
+        detail: () => (scene.animate ? 'On' : 'Off'),
         detailVariant: 'state',
         run: () => {
-          state.animate = !state.animate
-          ctx.storage.set('animate', state.animate)
-          world.setAnimate(state.animate)
+          scene.animate = !scene.animate
+          ctx.storage.set('animate', scene.animate)
+          applyTheme()
+          scene.worlds.forEach(w => w.setAnimate(scene.animate))
+          emit()
         }
       }
     })
@@ -1375,12 +1628,13 @@ export default {
         id: `${NAME}.creatures`,
         label: 'Lonely Mountain: Toggle ravens and the dragon',
         keywords: ['lonely', 'mountain', 'ravens', 'crows', 'dragon', 'creatures'],
-        detail: () => (state.creatures ? 'On' : 'Off'),
+        detail: () => (scene.creatures ? 'On' : 'Off'),
         detailVariant: 'state',
         run: () => {
-          state.creatures = !state.creatures
-          ctx.storage.set('creatures', state.creatures)
-          world.setCreatures(state.creatures)
+          scene.creatures = !scene.creatures
+          ctx.storage.set('creatures', scene.creatures)
+          scene.worlds.forEach(w => w.setCreatures(scene.creatures))
+          emit()
         }
       }
     })
@@ -1392,12 +1646,13 @@ export default {
         id: `${NAME}.dim`,
         label: 'Lonely Mountain: Cycle backdrop dimming',
         keywords: ['lonely', 'mountain', 'dim', 'bright', 'readability', 'contrast', 'background'],
-        detail: () => DIM_LABELS[state.dim] ?? 'Balanced',
+        detail: () => DIM_LABELS[scene.dim] ?? 'Balanced',
         detailVariant: 'state',
         run: () => {
-          const next = (state.dim + 1) % MTN.dimLevels.length
-          ctx.storage.set('dim', next)
-          world.setDim(next)
+          scene.dim = (scene.dim + 1) % MTN.dimLevels.length
+          ctx.storage.set('dim', scene.dim)
+          applyTheme()
+          emit()
         }
       }
     })
@@ -1409,7 +1664,7 @@ export default {
         id: `${NAME}.dragon`,
         label: 'Lonely Mountain: Wake the dragon',
         keywords: ['lonely', 'mountain', 'dragon', 'fire', 'wake'],
-        run: () => world.wakeDragon()
+        run: () => withWorld(w => w.wakeDragon(true, true))
       }
     })
 
@@ -1420,10 +1675,20 @@ export default {
         id: `${NAME}.ravens`,
         label: 'Lonely Mountain: Send ravens',
         keywords: ['lonely', 'mountain', 'ravens', 'crows', 'birds', 'flock', 'roac'],
-        run: () => world.sendRavens()
+        run: () => withWorld(w => w.sendRavens())
       }
     })
 
-    ctx.onDispose(world.stop)
+    if (OVERLAY_AREA && typeof useChatOverlay === 'function') {
+      ctx.register({ id: 'world', area: OVERLAY_AREA, render: MountainOverlay })
+    }
+
+    ctx.onDispose(() => {
+      clearTimeout(timer)
+      scene.onTheme = null
+      scene.worlds.clear()
+      scene.listeners.clear()
+      disposeTheme?.()
+    })
   }
 }
