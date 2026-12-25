@@ -1361,7 +1361,7 @@ function createWorld(canvas, api) {
 
 /* The chat overlay sits above the transcript and is shared by every plugin, so its stacking is left
    alone. Inside a chat the canvas fades itself over the text column and stays solid in the margins. */
-const TEXT_ALPHA = 0.18
+const TEXT_ALPHA = 0.45
 const TEXT_FEATHER = 32
 
 function readingMask(composer) {
