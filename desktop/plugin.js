@@ -481,14 +481,6 @@ ${T}:not(.dark) body::after {
   }
 }
 
-/* The overlay layer that holds the creatures sits above the transcript by default. Inside a chat it is
-   lowered (the selector names only the plugin's own marker) so the ravens, the dragon and the embers
-   pass behind the text, as the painting always did. On the landing screen it stays on top, because
-   the painted peak is a button there. */
-${T} :has(> [data-mtn-layer='chat']) {
-  z-index: -1 !important;
-}
-
 /* Shell: the app's own opaque painters are cleared so the backdrop shows (the same rules the app's
    Glass mode and the catalog wallpaper themes use). Everything else rides on theme tokens. */
 ${T} [data-contrib-shell],
@@ -1367,6 +1359,24 @@ function createWorld(canvas, api) {
   return world
 }
 
+/* The chat overlay sits above the transcript and is shared by every plugin, so its stacking is left
+   alone. Inside a chat the canvas fades itself over the text column and stays solid in the margins. */
+const TEXT_ALPHA = 0.18
+const TEXT_FEATHER = 32
+
+function readingMask(composer) {
+  const column = `rgba(0,0,0,${TEXT_ALPHA})`
+
+  if (!(composer.width > 40)) {
+    return `linear-gradient(${column}, ${column})`
+  }
+
+  const from = Math.round(composer.left)
+  const to = Math.round(composer.left + composer.width)
+
+  return `linear-gradient(to right, #000 ${from - TEXT_FEATHER}px, ${column} ${from}px, ${column} ${to}px, #000 ${to + TEXT_FEATHER}px)`
+}
+
 /* ── Overlay: one per visible chat, clipped and click-through by construction ── */
 
 function MountainOverlay() {
@@ -1501,11 +1511,21 @@ function MountainOverlay() {
   const r = clamp(chat.width * 0.06, 36, 96)
   const onPeak = chat.landing && scene.creatures && scene.animate && px > -r && px < chat.width + r && py > -r && py < chat.height
 
+  const mask = chat.landing ? 'none' : readingMask(chat.composer)
+
   const kids = [
     jsx('canvas', {
       ref: canvasRef,
       'aria-hidden': true,
-      style: { position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }
+      style: {
+        position: 'absolute',
+        inset: 0,
+        width: '100%',
+        height: '100%',
+        pointerEvents: 'none',
+        maskImage: mask,
+        WebkitMaskImage: mask
+      }
     })
   ]
 
@@ -1553,9 +1573,7 @@ function MountainOverlay() {
     )
   }
 
-  // The marker lets the theme CSS lower this layer behind the transcript while a chat is open.
   return jsxs('div', {
-    'data-mtn-layer': chat.landing ? 'landing' : 'chat',
     style: { position: 'absolute', inset: 0, pointerEvents: 'none' },
     children: kids
   })
